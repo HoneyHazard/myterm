@@ -24,9 +24,9 @@ curl -fsSL https://raw.githubusercontent.com/HoneyHazard/myterm/main/install.sh 
 
 This puts one bash script in `~/.local/bin`. It needs bash 4.4 or newer and the
 usual Linux command-line tools. To remove it, add ` -s -- --uninstall` after
-`bash`. You can also download `myterm` from the
-[latest release](https://github.com/HoneyHazard/myterm/releases/latest) or run
-`bin/myterm` from a clone.
+`bash`. If you use
+[eget](https://github.com/zyedidia/eget), `eget HoneyHazard/myterm --to ~/.local/bin`
+works too; settings are then opened with `myterm --configure`.
 
 ## What it does
 
