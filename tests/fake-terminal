@@ -1,0 +1,16 @@
+#!/bin/bash
+# Stands in for a terminal emulator. FAKE_<name> selects how it misbehaves.
+name=${0##*/}; var=FAKE_${name//-/_}; how=${!var:-ok}
+echo "$name $how LIBGL=${LIBGL_ALWAYS_SOFTWARE:-} TMUX=${TMUX:-} args: $*" >>"$FAKE_LOG"
+while [ $# -gt 0 ] && [ "$1" != --__run ]; do prev=$1; shift; done
+job=$2
+window() { TERM=xterm "$(dirname "$(readlink -f "$0")")/pty" "$FAKE_LOG.$name" "$prev" --__run "$job" </dev/null >/dev/null 2>&1; }
+case $how in
+    ok) window ;;
+    fail) echo "cannot open display" >&2; exit 1 ;;
+    hang) exec sleep 30 ;;
+    late) trap '' TERM; sleep 4; window ;;      # opens after myterm gave up
+    daemon) (sleep 0.4; window) & exit 0 ;;     # client exits, server opens later
+    segv_start) kill -SEGV $$ ;;
+    segv_later) window; kill -SEGV $$ ;;
+esac

@@ -1,0 +1,1433 @@
+#!/usr/bin/env bash
+# myterm - open any command in whichever terminal emulator actually works.
+# https://github.com/HoneyHazard/myterm   SPDX-License-Identifier: MIT
+#
+# One self-contained file: launcher, in-window runner, crash supervisor,
+# doctor, backup/import and the configuration TUI. See docs/ARCHITECTURE.md.
+
+MYTERM_VERSION=0.1.0
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 44 ]; then
+    echo "myterm: needs bash 4.4 or newer" >&2; exit 1
+fi
+case $OSTYPE in
+    linux*) ;;
+    *) echo "myterm: only Linux is supported for now ($OSTYPE). Forks and patches are welcome." >&2; exit 1 ;;
+esac
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+# Aliases, functions or a broken rc file of the caller must not affect us.
+unset -f command cd printf read 2>/dev/null
+unset CDPATH BASH_ENV ENV
+
+HOST=${MYTERM_HOST:-${HOSTNAME:-localhost}}; HOST=${HOST%%.*}; HOST=${HOST//[^A-Za-z0-9_-]/_}
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/myterm
+CONF=$CONF_DIR/hosts/$HOST.conf      # per host, so a synced ~/.config is safe
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/myterm/$HOST
+HEALTH=$STATE_DIR/health
+LOG=$STATE_DIR/log
+BACKUP_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/myterm/backups
+
+# ---------------------------------------------------------------- utilities
+
+QUIET=0 VERBOSE=0
+now() { printf -v REPLY '%(%s)T' -1; }
+log() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    printf '%(%F %T)T %s\n' -1 "$*" >>"$LOG" 2>/dev/null
+    return 0
+}
+warn() { log "warning: $*"; [ "$QUIET" = 1 ] || printf 'myterm: %s\n' "$*" >&2; }
+info() { [ "$VERBOSE" = 1 ] && printf 'myterm: %s\n' "$*" >&2; return 0; }
+die() { log "error: $*"; printf 'myterm: %s\n' "$*" >&2; exit "${2:-1}"; }
+have() { type -P -- "$1" >/dev/null 2>&1; }
+notify() { have notify-send && notify-send -a myterm -- "myterm" "$1" >/dev/null 2>&1 & }
+# Remove control characters, so a title can not smuggle in escape sequences.
+clean() { REPLY=${1//[[:cntrl:]]/ }; }
+
+trim_log() {
+    local n
+    [ -f "$LOG" ] || return 0
+    n=$(wc -c <"$LOG")
+    [ "$n" -gt 200000 ] && tail -c 100000 "$LOG" >"$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+    return 0
+}
+
+# ------------------------------------------------------------ configuration
+# key=value lines. Parsed, never sourced: a config file can not run code.
+
+declare -A CFG=()
+cfg_defaults() {
+    CFG=(
+        [terminal]=auto [fallbacks]=auto [shell]=auto [hold]=error
+        [warn_seconds]=4 [timeout]=12 [rc_timeout]=10 [custom_cmd]=''
+    )
+}
+cfg_load() {
+    local k v
+    cfg_defaults
+    [ -r "$CONF" ] || return 0
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        k=${k//[[:space:]]/}
+        [[ $k =~ ^[a-z][a-z0-9_.-]*$ ]] || continue
+        v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+        CFG[$k]=$v
+    done <"$CONF"
+    # Self-heal: nonsense values fall back to defaults instead of breaking.
+    [[ ${CFG[warn_seconds]} =~ ^[0-9]{1,3}$ ]] || CFG[warn_seconds]=4
+    [[ ${CFG[timeout]} =~ ^[1-9][0-9]{0,2}$ ]] || CFG[timeout]=12
+    [[ ${CFG[rc_timeout]} =~ ^[1-9][0-9]{0,2}$ ]] || CFG[rc_timeout]=10
+    [[ ${CFG[hold]} =~ ^(never|error|always)$ ]] || CFG[hold]=error
+    return 0
+}
+cfg_save() {
+    local k tmp
+    mkdir -p "${CONF%/*}" || return 1
+    tmp=$(mktemp "$CONF.XXXXXX") || return 1
+    {
+        echo "# myterm settings for host $HOST. Edit freely or run myterm_configure."
+        for k in "${!CFG[@]}"; do [ -n "${CFG[$k]}" ] && printf '%s=%s\n' "$k" "${CFG[$k]}"; done | sort
+    } >"$tmp" && mv -f "$tmp" "$CONF"
+}
+cfg_set() { CFG[$1]=$2; cfg_save; }
+
+# --------------------------------------------------------- terminal registry
+
+# Preference order when nothing is configured.
+ALL_TERMS=(ghostty kitty wezterm alacritty foot rio contour cosmic-term ptyxis
+    gnome-terminal konsole xfce4-terminal kgx mate-terminal tilix terminator
+    lxterminal qterminal urxvt st xterm)
+# After a failure: CPU-drawn, dependency-light ones first. The usual culprit is
+# the GPU driver, so trying another OpenGL terminal next would often fail too.
+SAFE_TERMS=(xfce4-terminal gnome-terminal mate-terminal lxterminal konsole
+    xterm urxvt st ptyxis kgx tilix terminator qterminal)
+
+declare -A T_FLATPAK=(
+    [wezterm]=org.wezfurlong.wezterm [ptyxis]=app.devsuite.Ptyxis
+    [rio]=com.rioterm.Rio [contour]=org.contourterminal.Contour
+)
+declare -A T_NOTE=(
+    [ghostty]="GPU, fast, native GTK look"
+    [kitty]="GPU, fast, scriptable, images"
+    [wezterm]="GPU, Lua config, built-in multiplexer"
+    [alacritty]="GPU, minimal, very fast"
+    [foot]="CPU, very fast and light, Wayland only"
+    [rio]="GPU, Rust/WebGPU, newer project"
+    [contour]="GPU, modern VT features"
+    [cosmic-term]="GPU, COSMIC desktop"
+    [ptyxis]="GTK4, container-aware"
+    [gnome-terminal]="CPU, dependable"
+    [konsole]="CPU, KDE, feature-rich"
+    [xfce4-terminal]="CPU, light, dependable"
+    [kgx]="GNOME Console, simple"
+    [mate-terminal]="CPU, dependable"
+    [tilix]="tiling panes"
+    [terminator]="tiling panes, Python"
+    [lxterminal]="CPU, very light"
+    [qterminal]="CPU, LXQt"
+    [urxvt]="CPU, very light, X11"
+    [st]="CPU, suckless, X11"
+    [xterm]="CPU, works almost anywhere on X11"
+    [custom]="your own command (custom_cmd=)"
+)
+
+# Accept the many ways people spell these.
+canon() {
+    local n=${1,,}
+    case $n in
+        xfce|xfce4|xfce-term|xfce4-term|xfce-terminal|xfce4-terminal) n=xfce4-terminal ;;
+        gnome|gnome-term|gnome-terminal) n=gnome-terminal ;;
+        kde|konsole) n=konsole ;;
+        wez|wezterm|wezerm) n=wezterm ;;
+        mate|mate-term|mate-terminal) n=mate-terminal ;;
+        cosmic|cosmic-term|cosmic-terminal) n=cosmic-term ;;
+        gnome-console|console|kgx) n=kgx ;;
+        rxvt|rxvt-unicode|urxvt) n=urxvt ;;
+        lxterm|lxterminal) n=lxterminal ;;
+        ghosty|ghostty) n=ghostty ;;
+    esac
+    [ -n "${T_NOTE[$n]:-}" ] || return 1
+    REPLY=$n
+}
+
+# Sets T_CMD to the launch prefix of a terminal; fails when not installed.
+declare -a T_CMD=()
+find_term() {
+    local t=$1 p d
+    T_CMD=()
+    case $t in
+        custom)
+            [ -n "${CFG[custom_cmd]}" ] || return 1
+            read -ra T_CMD <<<"${CFG[custom_cmd]}"
+            have "${T_CMD[0]}"; return ;;
+        st)
+            # "st" is a popular name for personal scripts; only trust a binary.
+            p=$(type -P st) || return 1
+            [ "$(head -c4 -- "$p" 2>/dev/null | tr -d '\0')" = $'\x7fELF' ] || return 1
+            T_CMD=("$p"); return 0 ;;
+    esac
+    if p=$(type -P "$t"); then T_CMD=("$p"); return 0; fi
+    # Launched from a window manager, PATH is often shorter than in a shell.
+    for d in "$HOME/.local/bin" "$HOME/.local/kitty.app/bin" "$HOME/.cargo/bin" \
+        /snap/bin /var/lib/snapd/snap/bin /usr/local/bin; do
+        [ -x "$d/$t" ] && { T_CMD=("$d/$t"); return 0; }
+    done
+    if [ -n "${T_FLATPAK[$t]:-}" ]; then
+        for d in "$HOME/.local/share/flatpak" /var/lib/flatpak; do
+            [ -d "$d/app/${T_FLATPAK[$t]}/current" ] && { T_CMD=(flatpak run "${T_FLATPAK[$t]}"); return 0; }
+        done
+    fi
+    return 1
+}
+
+# Can this terminal draw on the current display at all?
+usable_here() {
+    case $1 in
+        foot|cosmic-term) [ -n "${WAYLAND_DISPLAY:-}" ] ;;
+        xterm|urxvt|st) [ -n "${DISPLAY:-}" ] ;;
+        *) [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] ;;
+    esac
+}
+uses_gpu() { case $1 in ghostty|kitty|wezterm|alacritty|rio|contour|cosmic-term|ptyxis|kgx) return 0 ;; esac; return 1; }
+
+# Build ARGV: the full command line that runs "$SELF --__run JOB" in terminal $1.
+# Uses OPT_TITLE OPT_CLASS OPT_FONT OPT_TERM_ARGS and RENDER (gpu|software).
+declare -a ARGV=()
+build_argv() {
+    local t=$1 job=$2 size s
+    local -a a=() run=("$SELF" --__run "$job")
+    printf -v s '%q ' "${run[@]}"
+    size=${OPT_FONT:-${CFG[$t.font_size]:-}}
+    [[ $size =~ ^[0-9]+(\.[0-9]+)?$ ]] || size=
+    case $t in
+        ghostty)
+            a=(--gtk-single-instance=false)
+            [ -n "$OPT_TITLE" ] && a+=("--title=$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=("--x11-instance-name=$OPT_CLASS")
+            [ -n "$size" ] && a+=("--font-size=$size")
+            a+=("${OPT_TERM_ARGS[@]}" -e) ;;
+        kitty)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(--name "$OPT_CLASS")
+            [ -n "$size" ] && a+=(-o "font_size=$size")
+            a+=("${OPT_TERM_ARGS[@]}" --) ;;
+        wezterm)
+            [ -n "$size" ] && a+=(--config "font_size=$size")
+            [ "$RENDER" = software ] && a+=(--config 'front_end="Software"')
+            a+=(start --always-new-process)
+            [ -n "$OPT_CLASS" ] && a+=(--class "$OPT_CLASS")
+            a+=("${OPT_TERM_ARGS[@]}" --) ;;
+        alacritty)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(--class "$OPT_CLASS")
+            [ -n "$size" ] && a+=(-o "font.size=$size")
+            a+=("${OPT_TERM_ARGS[@]}" -e) ;;
+        foot)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(--app-id "$OPT_CLASS")
+            [ -n "$size" ] && a+=(-o "font=monospace:size=$size")
+            a+=("${OPT_TERM_ARGS[@]}") ;;
+        xfce4-terminal)
+            a=(--disable-server)
+            [ -n "$OPT_TITLE" ] && a+=(--title "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(--class "$OPT_CLASS")
+            [ -n "$size" ] && a+=(--font "Monospace $size")
+            a+=("${OPT_TERM_ARGS[@]}" -x) ;;
+        gnome-terminal)
+            [ -n "$OPT_TITLE" ] && a+=(--title "$OPT_TITLE")
+            a+=("${OPT_TERM_ARGS[@]}" --) ;;
+        mate-terminal)
+            a=(--disable-factory)
+            [ -n "$OPT_TITLE" ] && a+=(--title "$OPT_TITLE")
+            a+=("${OPT_TERM_ARGS[@]}" -x) ;;
+        ptyxis)
+            a=(--standalone)
+            [ -n "$OPT_TITLE" ] && a+=(--title "$OPT_TITLE")
+            a+=("${OPT_TERM_ARGS[@]}" --) ;;
+        terminator)
+            a=(--no-dbus)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            a+=("${OPT_TERM_ARGS[@]}" -x) ;;
+        kgx|cosmic-term) a=("${OPT_TERM_ARGS[@]}" --) ;;
+        contour) a=(terminal "${OPT_TERM_ARGS[@]}") ;;
+        lxterminal|qterminal|tilix) a=("${OPT_TERM_ARGS[@]}" -e); run=("${s% }") ;;
+        xterm)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(-name "$OPT_CLASS")
+            # Stock xterm is black on white in a tiny bitmap font; leave it
+            # alone when the user has X resources for it.
+            if [ -n "$size" ] || ! xterm_customised; then a+=(-fa Monospace -fs "${size:-11}"); fi
+            xterm_customised || a+=(-bg '#101010' -fg '#d9d9d9' -sl 10000)
+            a+=(-u8 "${OPT_TERM_ARGS[@]}" -e) ;;
+        urxvt)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(-name "$OPT_CLASS")
+            [ -n "$size" ] && a+=(-fn "xft:Monospace:size=$size")
+            a+=("${OPT_TERM_ARGS[@]}" -e) ;;
+        st)
+            [ -n "$OPT_TITLE" ] && a+=(-T "$OPT_TITLE")
+            [ -n "$OPT_CLASS" ] && a+=(-n "$OPT_CLASS")
+            a+=("${OPT_TERM_ARGS[@]}" -e) ;;
+        *) a=("${OPT_TERM_ARGS[@]}"); [ "$t" = custom ] || a+=(-e) ;;
+    esac
+    ARGV=("${T_CMD[@]}" "${a[@]}" "${run[@]}")
+}
+xterm_customised() { have xrdb && xrdb -query 2>/dev/null | grep -qi '^[*.]*xterm'; }
+
+# ------------------------------------------------------------------- health
+# Lines: EPOCH TERMINAL RENDERER start|crash
+
+health_add() { now; mkdir -p "$STATE_DIR" && printf '%s %s %s %s\n' "$REPLY" "$1" "$2" "$3" >>"$HEALTH"; }
+# count events: health_count TERM RENDERER|- KIND MAX_AGE_SECONDS
+health_count() {
+    local ts t r k n=0; now; local min=$((REPLY - $4))
+    [ -r "$HEALTH" ] && while read -r ts t r k _; do
+        [[ $ts =~ ^[0-9]+$ ]] || continue
+        [ "$ts" -ge "$min" ] && [ "$t" = "$1" ] && [ "$k" = "$3" ] || continue
+        [ "$2" = - ] || [ "$2" = "$r" ] || continue
+        n=$((n + 1))
+    done <"$HEALTH"
+    REPLY=$n
+}
+# A working start clears earlier failures to start (crashes are kept).
+health_ok() {
+    [ -s "$HEALTH" ] && grep -q "^[0-9]* $1 [a-z]* start\$" "$HEALTH" || return 0
+    grep -v "^[0-9]* $1 [a-z]* start\$" "$HEALTH" >"$HEALTH.tmp"
+    mv -f "$HEALTH.tmp" "$HEALTH"
+}
+# Two failures within a day: stop trying this one first.
+unhealthy() {
+    local a
+    health_count "$1" - start 86400; a=$REPLY
+    if uses_gpu "$1"; then health_count "$1" software crash 86400; else health_count "$1" - crash 86400; fi
+    [ $((a + REPLY)) -ge 2 ]
+}
+# Decide gpu or software drawing for terminal $1.
+pick_renderer() {
+    RENDER=cpu
+    uses_gpu "$1" || return 0
+    RENDER=gpu
+    case ${OPT_RENDER:-${CFG[$1.renderer]:-auto}} in
+        software) RENDER=software ;;
+        gpu) ;;
+        *)
+            health_count "$1" gpu crash 2592000
+            if [ "$REPLY" -gt 0 ]; then
+                RENDER=software
+                info "$1 crashed with GPU drawing recently; using software drawing"
+            fi ;;
+    esac
+}
+
+# --------------------------------------------------------------- environment
+
+# Variables describing the *calling* terminal are wrong in a new window. TMUX is
+# the famous one ("sessions should be nested with care"). Snap terminals also
+# leak library paths that make other programs load incompatible drivers.
+scrub_env() {
+    local v
+    unset TMUX TMUX_PANE STY WINDOW WINDOWID TERM TERMCAP TERMINFO COLORTERM COLORFGBG \
+        TERM_PROGRAM TERM_PROGRAM_VERSION VTE_VERSION LINES COLUMNS SHLVL
+    for v in $(compgen -e); do
+        case $v in
+            KITTY_*|GHOSTTY_*|WEZTERM_*|ALACRITTY_*|KONSOLE_*|GNOME_TERMINAL_*|TILIX_ID|TERMINATOR_*|MYTERM_JOB) unset "$v" ;;
+            LIBGL_DRIVERS_PATH|LD_LIBRARY_PATH|GDK_PIXBUF_*|GTK_PATH|GTK_EXE_PREFIX|GIO_MODULE_DIR|GI_TYPELIB_PATH|LIBVA_DRIVERS_PATH|__EGL_VENDOR_LIBRARY_DIRS|__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS|GTK_IM_MODULE_FILE|GSETTINGS_SCHEMA_DIR|FONTCONFIG_FILE|FONTCONFIG_PATH|LOCPATH)
+                case ${!v} in *snap/*) unset "$v" ;; esac ;;
+            SNAP|SNAP_*) unset "$v" ;;
+        esac
+    done
+}
+
+# Inside tmux/ssh/cron the display variables may be missing or stale.
+find_display() {
+    local v line
+    if [ -n "${TMUX:-}" ] && have tmux; then
+        for v in DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS; do
+            line=$(tmux show-environment "$v" 2>/dev/null) || continue
+            [ "${line%%=*}" = "$v" ] && export "$v=${line#*=}"
+        done
+    fi
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+# ------------------------------------------------------------------ launcher
+
+RUN_DIR=
+make_run_dir() {
+    local base=${XDG_RUNTIME_DIR:-}
+    if [ -z "$base" ] || [ ! -w "$base" ]; then
+        base=${TMPDIR:-/tmp}/myterm-$UID
+        (umask 077; mkdir -p "$base") 2>/dev/null
+        [ -O "$base" ] && [ ! -L "$base" ] || die "cannot create a private directory in ${TMPDIR:-/tmp}"
+    fi
+    RUN_DIR=$base/myterm
+    (umask 077; mkdir -p "$RUN_DIR") || die "cannot create $RUN_DIR"
+}
+# Finished jobs are swept lazily, so nobody has to coordinate deletion.
+sweep_jobs() {
+    local j pid
+    for j in "$RUN_DIR"/job.*; do
+        [ -d "$j" ] || continue
+        pid=; [ -r "$j/pid" ] && read -r pid <"$j/pid"
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
+        [ -n "$(find "$j" -maxdepth 0 -mmin +2 2>/dev/null)" ] && rm -rf -- "$j"
+    done
+}
+
+# Run terminal $1 for job dir $2. 0 = the command is running in its window.
+# On failure the reason is in REPLY. The job is claimed with an atomic mkdir, so a
+# terminal that wakes up after we gave up on it can not run the command again.
+try_term() {
+    local t=$1 job=$2 deadline sup rc
+    pick_renderer "$t"
+    build_argv "$t" "$job"
+    printf '%s\0' "${ARGV[@]}" >"$job/argv"
+    printf '%s\n' "$t" >"$job/term"; printf '%s\n' "$RENDER" >"$job/render"
+    rm -rf "$job/claim" "$job/exit" "$job/termpid"
+    info "trying $t ($RENDER)"
+    log "launch $t ($RENDER)"
+    (
+        scrub_env
+        if [ "$RENDER" = software ]; then
+            export MYTERM_SOFT=1 LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo
+        fi
+        # A new session: closing the calling terminal must not close this one.
+        if have setsid; then exec setsid "$BASH" "$SELF" --__supervise "$job"
+        else exec "$BASH" "$SELF" --__supervise "$job"; fi
+    ) </dev/null >/dev/null 2>"$job/stderr" &
+    sup=$!
+    disown "$sup" 2>/dev/null
+    now; deadline=$((REPLY + CFG[timeout]))
+    while :; do
+        [ -e "$job/started" ] && return 0
+        if [ -e "$job/exit" ]; then
+            rc=$(<"$job/exit")
+            # Client/server terminals exit 0 at once and open the window later.
+            if [ "${rc:-1}" != 0 ]; then
+                if mkdir "$job/claim" 2>/dev/null; then REPLY="exited with status $rc"; return 1; fi
+            fi
+        fi
+        now
+        if [ "$REPLY" -ge "$deadline" ]; then
+            if mkdir "$job/claim" 2>/dev/null; then
+                [ -r "$job/termpid" ] && kill "$(<"$job/termpid")" 2>/dev/null
+                REPLY="did not open a working window within ${CFG[timeout]}s"
+                return 1
+            fi
+            # Claimed in the last instant: it did work.
+            sleep 0.2; [ -e "$job/started" ] && return 0
+            deadline=$((deadline + 2))
+        fi
+        sleep 0.05
+    done
+}
+
+# Runs detached for as long as the terminal does; learns from crashes.
+supervise() {
+    local job=$1 t r rc pid
+    local -a cmd
+    cd "$HOME" 2>/dev/null || cd /
+    mapfile -d '' -t cmd <"$job/argv"
+    t=$(<"$job/term"); r=$(<"$job/render")
+    "${cmd[@]}" &
+    pid=$!
+    echo "$pid" >"$job/termpid"
+    # The shell's own "Segmentation fault" notice is not useful here.
+    wait "$pid" 2>/dev/null; rc=$?
+    echo "$rc" >"$job/exit.tmp" 2>/dev/null && mv -f "$job/exit.tmp" "$job/exit"
+    [ -e "$job/started" ] || return 0
+    case $rc in
+        132|134|135|136|139) # ILL ABRT BUS FPE SEGV
+            health_add "$t" "$r" crash
+            log "$t crashed (signal $((rc - 128)), $r drawing)"
+            if [ "$r" = gpu ] && uses_gpu "$t"; then
+                notify "$t crashed. New windows will use software drawing for 30 days."
+            else notify "$t crashed. See: myterm --doctor"; fi ;;
+    esac
+}
+
+declare -a CHAIN=()
+chain_add() {
+    local t
+    for t in "${CHAIN[@]}"; do [ "$t" = "$1" ] && return 0; done
+    usable_here "$1" && find_term "$1" && CHAIN+=("$1")
+    return 0
+}
+# Fill CHAIN with installed, usable terminals, best first. WARNINGS may grow.
+build_chain() {
+    local t first='' demoted=''
+    CHAIN=()
+    if [ "$OPT_ONLY" = 1 ]; then
+        t=${OPT_TERM:-${CFG[terminal]}}
+        canon "$t" || die "--only needs a terminal" 2
+        chain_add "$REPLY"
+        [ ${#CHAIN[@]} -gt 0 ] || die "$REPLY is not installed or cannot run in this session"
+    elif [ "$OPT_SAFE" = 1 ]; then
+        chain_add xterm
+        for t in "${SAFE_TERMS[@]}"; do chain_add "$t"; done
+    else
+        first=$OPT_TERM
+        if [ -z "$first" ] && [ "${CFG[terminal]}" != auto ]; then
+            if canon "${CFG[terminal]}"; then first=$REPLY
+            else WARNINGS+=("unknown terminal \"${CFG[terminal]}\" in the settings; choosing one automatically"); fi
+        fi
+        if [ -n "$first" ]; then
+            if ! find_term "$first"; then
+                WARNINGS+=("$first is not installed; run myterm_configure to install or change it")
+            elif ! usable_here "$first"; then
+                WARNINGS+=("$first cannot run in this kind of session")
+            elif [ -z "$OPT_TERM" ] && unhealthy "$first"; then
+                demoted=$first
+                WARNINGS+=("$first failed repeatedly in the last day, so it is tried last (myterm --reset-health to retry)")
+            else chain_add "$first"; fi
+        fi
+        if [ "${CFG[fallbacks]}" != auto ]; then
+            for t in ${CFG[fallbacks]//,/ }; do canon "$t" && chain_add "$REPLY"; done
+        elif [ -z "$first" ]; then
+            for t in "${ALL_TERMS[@]}"; do unhealthy "$t" || chain_add "$t"; done
+        fi
+        for t in "${SAFE_TERMS[@]}" "${ALL_TERMS[@]}"; do chain_add "$t"; done
+        [ -n "$demoted" ] && chain_add "$demoted"
+    fi
+}
+
+launch() {
+    local t job reason
+    local -a WARNINGS=()
+    if [ "$OPT_TMUX" = 1 ]; then launch_tmux; return; fi
+    if [ "$OPT_HERE" = 1 ]; then run_here; return; fi
+    if ! find_display; then
+        if [ -t 0 ] && [ -t 1 ]; then warn "no graphical display; running here instead"; run_here; return; fi
+        die "no graphical display and no terminal to fall back to"
+    fi
+    build_chain
+    if [ "$OPT_DRY" = 1 ]; then
+        for t in "${WARNINGS[@]}"; do warn "$t"; done
+        for t in "${CHAIN[@]}"; do
+            find_term "$t"; pick_renderer "$t"; build_argv "$t" JOB
+            printf '%-15s %-9s' "$t" "$RENDER"; printf ' %q' "${ARGV[@]}"; echo
+        done
+        return 0
+    fi
+    make_run_dir; sweep_jobs; trim_log
+    job=$(mktemp -d "$RUN_DIR/job.XXXXXX") || die "cannot create a job directory"
+    printf '%s\0' "${CMD[@]}" >"$job/cmd"; [ ${#CMD[@]} -eq 0 ] && : >"$job/cmd"
+    pwd >"$job/cwd"
+    {
+        printf 'MODE=%q\nTITLE=%q\nHOLD=%q\nWARN_SECONDS=%q\nRC_TIMEOUT=%q\nSAFE=%q\nUSER_SHELL=%q\n' \
+            "$MODE" "$OPT_TITLE" "${OPT_HOLD:-${CFG[hold]}}" "${CFG[warn_seconds]}" \
+            "${CFG[rc_timeout]}" "$OPT_SAFE" "${CFG[shell]}"
+    } >"$job/opts"
+        for t in "${CHAIN[@]}"; do
+        printf '%s\n' "${WARNINGS[@]}" >"$job/warnings"
+        find_term "$t" || continue
+        if try_term "$t" "$job"; then
+            health_ok "$t"
+            for reason in "${WARNINGS[@]}"; do warn "$reason"; done
+            [ ${#WARNINGS[@]} -gt 0 ] && warn "using $t"
+            if [ "$OPT_WAIT" = 1 ]; then wait_job "$job"; return; fi
+            return 0
+        fi
+        WARNINGS+=("$t $REPLY")   # before health_add, which reuses REPLY
+        health_add "$t" "$RENDER" start
+        if [ -s "$job/stderr" ]; then
+            log "$t said: $(tail -n 5 "$job/stderr" | tr '\n' '|')"
+        fi
+    done
+    for reason in "${WARNINGS[@]}"; do warn "$reason"; done
+    if [ -t 0 ] && [ -t 1 ]; then warn "no terminal could be opened; running here instead"; run_here; return; fi
+    notify "No terminal could be opened. See $LOG"
+    die "no terminal could be opened (tried: ${CHAIN[*]:-none installed}). Details: $LOG"
+}
+
+# --wait: block until the command ends and return its status.
+wait_job() {
+    local job=$1 pid='' rc
+    while [ ! -e "$job/status" ]; do
+        [ -z "$pid" ] && [ -r "$job/pid" ] && read -r pid <"$job/pid"
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            sleep 0.2; [ -e "$job/status" ] || return 129
+        fi
+        sleep 0.1
+    done
+    rc=$(<"$job/status"); return "${rc:-1}"
+}
+
+launch_tmux() {
+    have tmux || die "tmux is not installed"
+    local title=${OPT_TITLE:-${CMD[0]:-shell}} s
+    clean "$title"; title=${REPLY:0:40}
+    if [ ${#CMD[@]} -eq 0 ]; then s=
+    elif [ "$MODE" = string ]; then s=${CMD[0]}
+    else printf -v s '%q ' "${CMD[@]}"; fi
+    if [ -n "${TMUX:-}" ]; then tmux new-window -c "$PWD" -n "$title" ${s:+"$s"}
+    elif [ -t 0 ]; then exec tmux new-session -c "$PWD" -n "$title" ${s:+"$s"}
+    else die "--tmux needs a running tmux session or a terminal"; fi
+}
+
+run_here() {
+    case ${CMD[0]+set}${TERM:-dumb} in
+        setlinux|linux) info "Linux console: 16 colours and limited symbols are normal here" ;;
+    esac
+    if [ ${#CMD[@]} -eq 0 ]; then
+        [ "$OPT_SAFE" = 1 ] && exec "$BASH" --noprofile --norc -i
+        pick_shell "${CFG[shell]}"; exec "$REPLY" -i
+    fi
+    if [ "$MODE" = string ]; then "$BASH" -c "${CMD[0]}"; else "${CMD[@]}"; fi
+}
+
+# ----------------------------------------------------------- inside the window
+
+pick_shell() {
+    local s=$1
+    [ "$s" = auto ] && s=${SHELL:-}
+    [ -n "$s" ] && s=$(type -P -- "$s") && [ -x "$s" ] || s=$BASH
+    case $s in */false|*/nologin) s=$BASH ;; esac
+    REPLY=$s
+}
+
+run_job() {
+    local job=$1 rc w line t0 took
+    local MODE=shell TITLE='' HOLD=error WARN_SECONDS=4 RC_TIMEOUT=10 SAFE=0 USER_SHELL=auto
+    local -a cmd=()
+    [ -d "$job" ] && mkdir "$job/claim" 2>/dev/null || exit 0
+    echo $$ >"$job/pid"
+    : >"$job/started"
+    # shellcheck disable=SC1091  # written by launch() with %q, in a 0700 directory
+    . "$job/opts"
+    mapfile -d '' -t cmd <"$job/cmd"
+    cd "$(<"$job/cwd")" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /
+    trap ':' INT
+    trap 'echo 129 >"$job/status"; exit 129' HUP TERM
+    # Software drawing is for the terminal, not for programs started in it.
+    if [ -n "${MYTERM_SOFT:-}" ]; then unset MYTERM_SOFT LIBGL_ALWAYS_SOFTWARE GSK_RENDERER; fi
+    if ! terminfo_ok "${TERM:-dumb}"; then
+        printf 'myterm: no terminfo entry for %s; using xterm-256color\n' "${TERM:-dumb}"
+        export TERM=xterm-256color
+    fi
+    clean "${TITLE:-${cmd[0]:+[ ${cmd[*]} ]}}"
+    [ -n "$REPLY" ] && printf '\033]0;%s\007' "${REPLY:0:200}"
+
+    w=0
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        [ $w = 0 ] && printf '\033[1;33m'
+        clean "$line"; printf ' ! %s\n' "$REPLY"; w=1
+    done <"$job/warnings"
+    if [ $w = 1 ]; then
+        printf '\033[0m'
+        if [ "$WARN_SECONDS" -gt 0 ]; then
+            printf '   continuing in %ss (any key to skip) ' "$WARN_SECONDS"
+            read -rsn1 -t "$WARN_SECONDS"; echo
+        fi
+    fi
+
+    t0=${EPOCHREALTIME/[.,]/}
+    if [ "$SAFE" = 1 ]; then
+        run_clean "${cmd[@]}"; rc=$?
+    else
+        run_normal "${cmd[@]}"; rc=$?
+        took=$(((${EPOCHREALTIME/[.,]/} - t0) / 1000000))
+        # rc_ok is written once the startup files are through. Missing after a
+        # quick exit means they ended the shell before the command could run.
+        if [ ! -e "$job/rc_ok" ] && [ -e "$job/rc_expected" ] && [ "$took" -lt 3 ]; then
+            printf '\n\033[1;33m ! Your shell startup files ended the shell early (status %s).\n' "$rc"
+            printf '   Running without them. Check with: myterm --doctor\033[0m\n'
+            log "startup files ended the shell (status $rc); used a clean shell"
+            run_clean "${cmd[@]}"; rc=$?
+        fi
+    fi
+    echo "$rc" >"$job/status"
+    if [ "$HOLD" = always ] || { [ "$HOLD" = error ] && [ ${#cmd[@]} -gt 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -lt 129 ]; }; then
+        printf '\n\033[2m[ finished with status %s - press Enter to close ]\033[0m' "$rc"
+        read -r
+    fi
+    exit "$rc"
+}
+
+terminfo_ok() {
+    have infocmp || return 0
+    infocmp "$1" >/dev/null 2>&1
+}
+
+run_clean() {
+    local -a sh=("$BASH" --noprofile --norc)
+    export PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if [ $# -eq 0 ]; then
+        PS1='[safe] \w \$ ' "${sh[@]}" -i
+    elif [ "$MODE" = string ]; then "${sh[@]}" -c "$1"
+    else "${sh[@]}" -c '"$@"' myterm "$@"; fi
+}
+
+# Commands run through an interactive bash, so PATH and aliases from ~/.bashrc
+# work even when the window was opened by a window manager.
+run_normal() {
+    local sh dog rc
+    export MYTERM_JOB=$job
+    if [ $# -eq 0 ]; then
+        pick_shell "$USER_SHELL"; sh=$REPLY
+        case ${sh##*/} in
+            bash)
+                : >"$job/rc_expected"
+                cat >"$job/bashrc" <<'RC'
+[ -f ~/.bashrc ] && . ~/.bashrc
+: >"$MYTERM_JOB/rc_ok"; unset MYTERM_JOB
+RC
+                rc_watchdog; dog=$!
+                "$sh" --rcfile "$job/bashrc" -i; rc=$? ;;
+            *) unset MYTERM_JOB; "$sh" -i; return ;;
+        esac
+    else
+        : >"$job/rc_expected"
+        rc_watchdog; dog=$!
+        if [ "$MODE" = string ]; then
+            "$BASH" -ic ': >"$MYTERM_JOB/rc_ok"; unset MYTERM_JOB; eval "$1"' myterm "$1"; rc=$?
+        else
+            "$BASH" -ic ': >"$MYTERM_JOB/rc_ok"; unset MYTERM_JOB; "$@"' myterm "$@"; rc=$?
+        fi
+    fi
+    kill "$dog" 2>/dev/null
+    return "$rc"
+}
+rc_watchdog() {
+    (
+        trap - INT HUP TERM
+        exec </dev/null; sleep 2 >/dev/null 2>&1; [ -e "$job/rc_ok" ] && exit
+        log "startup files took more than 2s"
+        sleep "$RC_TIMEOUT" >/dev/null 2>&1; [ -e "$job/rc_ok" ] && exit
+        printf '\n\033[1;33m ! Your shell startup files are still running. Ctrl-C may skip the slow part;\n   "myterm --safe" opens a shell without them, "myterm --doctor" finds the cause.\033[0m\n'
+    ) &
+}
+
+# -------------------------------------------------------------------- doctor
+
+c_ok() { printf '  \033[32mok\033[0m    %s\n' "$*"; }
+c_warn() { printf '  \033[33mwarn\033[0m  %s\n' "$*"; ISSUES=$((ISSUES + 1)); }
+c_bad() { printf '  \033[31mbad\033[0m   %s\n' "$*"; ISSUES=$((ISSUES + 1)); }
+c_note() { printf '        %s\n' "$*"; }
+
+# setsid: an interactive shell under timeout(1) would otherwise fight for the tty.
+probe_rc() { setsid -w timeout 15 "$BASH" -ic 'exit 0' </dev/null >/dev/null 2>&1; }
+
+doctor() {
+    local f t t0 ms rc tmp r out
+    ISSUES=0
+    printf 'myterm %s on %s\n\nSession\n' "$MYTERM_VERSION" "$HOST"
+    if find_display; then c_ok "display: ${WAYLAND_DISPLAY:+Wayland $WAYLAND_DISPLAY }${DISPLAY:+X11 $DISPLAY}"
+    else c_warn "no graphical display; commands run in the current terminal"; fi
+    if terminfo_ok "${TERM:-dumb}"; then c_ok "TERM=${TERM:-dumb} has a terminfo entry"
+    else c_bad "TERM=$TERM has no terminfo entry here (try: TERM=xterm-256color)"; fi
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *[Uu][Tt][Ff]8*|*[Uu][Tt][Ff]-8*) c_ok "UTF-8 locale" ;;
+        *) c_warn "locale is not UTF-8; line drawing and symbols may look wrong" ;;
+    esac
+    if have tmux; then
+        t=$(tmux show -gv default-terminal 2>/dev/null)
+        case $t in
+            '') ;;
+            screen*|tmux*)
+                if terminfo_ok "$t"; then c_ok "tmux default-terminal is $t"; else c_bad "tmux default-terminal $t has no terminfo entry"; fi
+                out=$(tmux show -g terminal-overrides 2>/dev/null; tmux show -g terminal-features 2>/dev/null)
+                case $out in *:Tc*|*RGB*) c_ok "tmux passes true colour through" ;;
+                    *) c_warn "tmux true colour is off; add to ~/.tmux.conf:"; c_note "set -as terminal-features ',*:RGB'" ;; esac ;;
+            *) c_warn "tmux default-terminal is $t; use tmux-256color or screen-256color" ;;
+        esac
+    fi
+
+    printf '\nTerminals\n'
+    build_chain_quiet
+    if [ ${#CHAIN[@]} -eq 0 ]; then c_bad "no usable terminal installed"; else c_ok "order: ${CHAIN[*]}"; fi
+    if [ ${#CHAIN[@]} -eq 1 ]; then c_warn "only one usable terminal; install xterm as a safety net"; fi
+    for t in "${ALL_TERMS[@]}"; do
+        find_term "$t" || continue
+        health_count "$t" - crash 2592000; [ "$REPLY" -gt 0 ] && c_warn "$t crashed $REPLY time(s) in 30 days"
+        health_count "$t" - start 86400; [ "$REPLY" -gt 0 ] && c_warn "$t failed to start $REPLY time(s) today"
+    done
+    if have glxinfo && [ -n "${DISPLAY:-}" ]; then
+        r=$(timeout 10 glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p')
+        case $r in
+            '') c_warn "OpenGL does not work; use software drawing or a CPU terminal" ;;
+            *llvmpipe*|*softpipe*) c_warn "OpenGL is drawn by the CPU ($r); a CPU terminal is lighter" ;;
+            *HSW*|*Haswell*|*IVB*|*"Ivy Bridge"*|*BYT*|*"Bay Trail"*|*SNB*|*"Sandy Bridge"*)
+                t=${CHAIN[0]:-xterm}
+                if uses_gpu "$t" && [ "${CFG[$t.renderer]:-auto}" != software ]; then
+                    c_warn "old Intel GPU ($r): GPU terminals are known to crash in its driver"
+                    c_note "Consider software drawing for $t in myterm_configure."
+                else c_ok "OpenGL: $r"; fi ;;
+            *) c_ok "OpenGL: $r" ;;
+        esac
+    fi
+
+    printf '\nShell startup files\n'
+    for f in ~/.bashrc ~/.bash_profile ~/.bash_login ~/.profile; do
+        [ -f "$f" ] || continue
+        if out=$("$BASH" -n "$f" 2>&1); then c_ok "${f/#$HOME/\~} parses"
+        else c_bad "${f/#$HOME/\~} has a syntax error"; c_note "${out%%$'\n'*}"; fi
+        if grep -nE '^[[:space:]]*(export[[:space:]]+)?TERM=' "$f" >/dev/null; then
+            c_warn "${f/#$HOME/\~} sets TERM; that breaks colours in some terminals"; fi
+        if grep -nE '^[[:space:]]*exec[[:space:]]+[^<>0-9&{]' "$f" >/dev/null; then
+            c_warn "${f/#$HOME/\~} uses exec; commands given to a new window may never run"; fi
+    done
+    have zsh && [ -f ~/.zshrc ] && { if zsh -n ~/.zshrc 2>/dev/null; then c_ok ".zshrc parses"; else c_bad ".zshrc has a syntax error"; fi; }
+    f=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
+    have fish && [ -f "$f" ] && { if fish -n "$f" 2>/dev/null; then c_ok "config.fish parses"; else c_bad "config.fish has a syntax error"; fi; }
+    if have setsid && have timeout; then
+        t0=${EPOCHREALTIME/[.,]/}; probe_rc; rc=$?
+        ms=$(((${EPOCHREALTIME/[.,]/} - t0) / 1000))
+        if [ $rc = 124 ]; then c_bad "bash startup hangs (stopped after 15s)"
+        elif [ $rc != 0 ]; then c_bad "bash startup files end the shell (status $rc)"
+        elif [ $ms -gt 1000 ]; then c_warn "bash startup takes ${ms} ms"
+        else c_ok "bash startup takes ${ms} ms"; fi
+        if { [ $ms -gt 1000 ] || [ $rc = 124 ]; } && [ "${BASH_VERSINFO[0]}" -ge 5 ]; then
+            c_note "slowest lines:"
+            # Only times and line numbers are shown: a trace can contain secrets.
+            tmp=$(mktemp) || return 1
+            BASH_XTRACEFD=9 PS4='+@$EPOCHREALTIME@${BASH_SOURCE}:${LINENO}@' \
+                setsid -w timeout 15 "$BASH" -ixc 'exit 0' </dev/null >/dev/null 2>&1 9>"$tmp"
+            awk -F@ '/^\++@/ { gsub(",", ".", $2); if (p) d[w] += $2 - p; p = $2; w = $3 }
+                END { for (k in d) if (d[k] > 0.05) printf "%7.0f ms  %s\n", d[k] * 1000, k }' "$tmp" |
+                sort -rn | head -n 5 | while IFS= read -r t; do c_note "$t"; done
+            rm -f "$tmp"
+        fi
+    fi
+    if [ $ISSUES = 0 ]; then printf '\nNo problems found.\n'
+    else printf '\n%s item(s) to look at. "myterm --safe" opens a shell without startup files.\n' "$ISSUES"; fi
+    [ $ISSUES = 0 ]
+}
+build_chain_quiet() { local -a WARNINGS=(); build_chain; }
+
+list_terms() {
+    local t s
+    cfg_load; find_display
+    for t in "${ALL_TERMS[@]}"; do
+        if ! find_term "$t"; then s="not installed"
+        elif ! usable_here "$t"; then s="not for this session"
+        elif unhealthy "$t"; then s="failing"
+        else s=ready; fi
+        [ "$t" = "${CFG[terminal]}" ] && s+=" (default)"
+        printf '%-15s %-22s %s\n' "$t" "$s" "${T_NOTE[$t]}"
+    done
+}
+
+# ----------------------------------------------------------- backup and import
+# Archive layout: manifest, myterm.conf, files/TERMINAL/<path below $HOME>,
+# dconf/TERMINAL.ini. Plain tar.gz, readable without myterm.
+
+term_files() { # paths relative to $HOME
+    case $1 in
+        ghostty) echo .config/ghostty ;;
+        kitty) echo .config/kitty ;;
+        wezterm) printf '%s\n' .config/wezterm .wezterm.lua ;;
+        alacritty) printf '%s\n' .config/alacritty .alacritty.toml .alacritty.yml ;;
+        foot) echo .config/foot ;;
+        rio) echo .config/rio ;;
+        contour) echo .config/contour ;;
+        cosmic-term) echo .config/cosmic/com.system76.CosmicTerm ;;
+        xfce4-terminal) printf '%s\n' .config/xfce4/terminal .config/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml .local/share/xfce4/terminal ;;
+        konsole) printf '%s\n' .config/konsolerc .local/share/konsole ;;
+        terminator) echo .config/terminator ;;
+        lxterminal) echo .config/lxterminal ;;
+        qterminal) echo .config/qterminal.org ;;
+        xterm|urxvt) echo .Xresources ;;
+    esac
+}
+term_dconf() {
+    case $1 in
+        gnome-terminal) echo /org/gnome/terminal/ ;;
+        ptyxis) echo /org/gnome/Ptyxis/ ;;
+        kgx) echo /org/gnome/Console/ ;;
+        mate-terminal) echo /org/mate/terminal/ ;;
+        tilix) echo /com/gexperts/Tilix/ ;;
+    esac
+}
+has_config() {
+    local f d
+    while IFS= read -r f; do [ -n "$f" ] && [ -e "$HOME/$f" ] && return 0; done < <(term_files "$1")
+    d=$(term_dconf "$1"); [ -n "$d" ] && have dconf && [ -n "$(dconf list "$d" 2>/dev/null)" ]
+}
+
+# do_backup FILE|'' "term term ..."|''
+do_backup() {
+    local out=$1 only=$2 t f d tmp stamp got=
+    printf -v stamp '%(%Y%m%d-%H%M%S)T' -1
+    [ -n "$out" ] || out=$BACKUP_DIR/$HOST-$stamp.tar.gz
+    mkdir -p "$(dirname -- "$out")" || return 1
+    tmp=$(mktemp -d) || return 1
+    for t in ${only:-"${ALL_TERMS[@]}"}; do
+        has_config "$t" || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] && [ -e "$HOME/$f" ] || continue
+            mkdir -p "$tmp/files/$t/$(dirname "$f")"
+            # -L: store what symlinked dotfiles point to.
+            cp -RL -- "$HOME/$f" "$tmp/files/$t/$f" 2>/dev/null || warn "some of ~/$f could not be read"
+        done < <(term_files "$t")
+        d=$(term_dconf "$t")
+        if [ -n "$d" ] && have dconf; then mkdir -p "$tmp/dconf"; dconf dump "$d" >"$tmp/dconf/$t.ini"; fi
+        got+=" $t"
+    done
+    [ -f "$CONF" ] && cp -- "$CONF" "$tmp/myterm.conf"
+    printf 'format=1\nhost=%s\ndate=%s\nterminals=%s\n' "$HOST" "$stamp" "${got# }" >"$tmp/manifest"
+    (umask 077; tar -C "$tmp" -czf "$out.part" .) && mv -f -- "$out.part" "$out"; local rc=$?
+    rm -rf -- "$tmp"
+    [ $rc = 0 ] || return 1
+    REPLY=$out
+}
+
+# Unpack an archive that may come from someone else. Sets REPLY to the directory.
+open_backup() {
+    local file=$1 tmp bad
+    [ -r "$file" ] || { warn "cannot read $file"; return 1; }
+    bad=$(tar -tzf "$file" 2>/dev/null | grep -E '^/|(^|/)\.\.(/|$)' | head -n1)
+    [ -z "$bad" ] || { warn "refusing $file: unsafe path in archive"; return 1; }
+    # Regular files and directories only: a link could point outside.
+    bad=$(LC_ALL=C tar -tvzf "$file" 2>/dev/null | grep -v '^[-d]' | head -n1)
+    [ -z "$bad" ] || { warn "refusing $file: it contains links or special files"; return 1; }
+    tmp=$(mktemp -d) || return 1
+    if ! tar -C "$tmp" --no-same-owner --no-same-permissions -xzf "$file" 2>/dev/null || ! grep -q '^format=1$' "$tmp/manifest" 2>/dev/null; then
+        rm -rf -- "$tmp"; warn "$file is not a myterm backup"; return 1
+    fi
+    REPLY=$tmp
+}
+
+GROUPS_ALL="fonts colors keys window behavior"
+main_conf() { # the main settings file of terminals with one-setting-per-line syntax
+    case $1 in
+        ghostty) if [ -e "$2/.config/ghostty/config.ghostty" ]; then echo .config/ghostty/config.ghostty; else echo .config/ghostty/config; fi ;;
+        kitty) echo .config/kitty/kitty.conf ;;
+        *) return 1 ;;
+    esac
+}
+# Print the lines of FILE that are (in=1) or are not (in=0) in the groups.
+filter_groups() {
+    awk -v want=" $2 " -v in_="$3" '
+        function grp(k) {
+            if (k ~ /^(font|bold_font|italic_font|bold_italic_font|symbol_map|modify_font|adjust-|disable_ligatures|text_composition)/) return "fonts"
+            if (k ~ /^(palette|theme|foreground|background$|cursor-color|cursor-text|cursor$|cursor_text_color|selection|color[0-9]|url_color|minimum-contrast|bold-|active_tab_|inactive_tab_|tab_bar_background|mark[0-9]|active_border|inactive_border|bell_border|include$)/) return "colors"
+            if (k ~ /^(keybind|map|mouse_map|kitty_mod|action_alias|kitten_alias|clear_all_shortcuts)/) return "keys"
+            if (k ~ /^(window|gtk|background[-_]|tab|draw_minimal|hide_window|initial_window|remember_window|placement|enabled_layouts|unfocused|split)/) return "window"
+            return "behavior"
+        }
+        /^[ \t]*(#|$)/ { if (!in_) print; next }
+        { k = $1; sub(/=.*/, "", k); m = index(want, " " grp(k) " ") > 0; if (m == in_) print }' "$1"
+}
+
+# do_import DIR "term ..." "group ..."|all    (after an automatic backup)
+do_import() {
+    local dir=$1 terms=$2 groups=$3 t f d src dst tmp saved
+    do_backup "" "" || { warn "could not back up the current settings; nothing was changed"; return 1; }
+    saved=$REPLY
+    for t in $terms; do
+        if [ "$t" = myterm ]; then
+            [ -f "$dir/myterm.conf" ] && mkdir -p "${CONF%/*}" && cp -- "$dir/myterm.conf" "$CONF" && cfg_load
+            continue
+        fi
+        [ -n "${T_NOTE[$t]:-}" ] || continue
+        if [ "$groups" != all ]; then
+            f=$(main_conf "$t" "$dir/files/$t") || { warn "$t can only be imported as a whole; skipped"; continue; }
+            src=$dir/files/$t/$f; [ -f "$src" ] || continue
+            f=$(main_conf "$t" "$HOME"); dst=$HOME/$f; mkdir -p "$(dirname -- "$dst")"; [ -e "$dst" ] || : >"$dst"
+            tmp=$(mktemp) || return 1
+            { filter_groups "$dst" "$groups" 0; printf '\n# imported by myterm: %s\n' "$groups"; filter_groups "$src" "$groups" 1; } >"$tmp"
+            cat "$tmp" >"$dst"; rm -f "$tmp"   # cat keeps symlinks and modes
+            # Colour settings may refer to theme files next to the main file.
+            case " $groups " in *" colors "*)
+                for d in "$(dirname "$src")"/{themes,*theme*.conf}; do [ -e "$d" ] && cp -R -- "$d" "$(dirname "$dst")/"; done ;; esac
+            continue
+        fi
+        while IFS= read -r f; do
+            src=$dir/files/$t/$f; [ -n "$f" ] && [ -e "$src" ] || continue
+            dst=$HOME/$f; mkdir -p "$(dirname -- "$dst")"
+            if [ -d "$src" ]; then mkdir -p "$dst" && cp -R -- "$src/." "$dst/"
+            elif [ "$t" = xfce4-terminal ] && [[ $f == *.xml ]] && have xfconf-query; then import_xfconf "$src"
+            else cat -- "$src" >"$dst"; fi
+        done < <(term_files "$t")
+        d=$(term_dconf "$t")
+        [ -n "$d" ] && have dconf && [ -s "$dir/dconf/$t.ini" ] && dconf load "$d" <"$dir/dconf/$t.ini"
+    done
+    REPLY=$saved
+}
+# The Xfce settings daemon overwrites the file, so go through it instead.
+import_xfconf() {
+    local n t v
+    sed -n 's/.*<property name="\([A-Za-z0-9-]*\)" type="\([a-z0-9]*\)" value="\([^"]*\)".*/\1 \2 \3/p' "$1" |
+        while read -r n t v; do
+            v=${v//&lt;/<}; v=${v//&gt;/>}; v=${v//&quot;/\"}; v=${v//&amp;/&}
+            xfconf-query -c xfce4-terminal -p "/$n" -n -t "$t" -s "$v" 2>/dev/null
+        done
+}
+
+# ------------------------------------------------------------------ installing
+
+OS_FAMILY=
+detect_os() {
+    local ID='' ID_LIKE='' k v
+    while IFS='=' read -r k v; do
+        v=${v//\"/}
+        case $k in ID) ID=$v ;; ID_LIKE) ID_LIKE=$v ;; esac
+    done </etc/os-release
+    OS_FAMILY=other
+    if [ -e /run/ostree-booted ]; then OS_FAMILY=ostree; return; fi
+    case " $ID $ID_LIKE " in
+        *' fedora '*|*' rhel '*) OS_FAMILY=fedora ;;
+        *' debian '*|*' ubuntu '*) OS_FAMILY=debian ;;
+        *' arch '*) OS_FAMILY=arch ;;
+        *suse*) OS_FAMILY=suse ;;
+        *' alpine '*) OS_FAMILY=alpine ;;
+        *' void '*) OS_FAMILY=void ;;
+    esac
+}
+pkg_name() {
+    case $OS_FAMILY:$1 in
+        debian:kgx) echo gnome-console ;;
+        fedora:kgx|arch:kgx|suse:kgx) echo gnome-console ;;
+        arch:st|alpine:st|void:st|fedora:st|suse:st) echo st ;;
+        debian:st) echo stterm ;;
+        *:urxvt) echo rxvt-unicode ;;
+        arch:contour|fedora:contour|debian:contour) echo contour ;;
+        *) echo "$1" ;;
+    esac
+}
+# Prints "LABEL<TAB>COMMAND" for every way that was confirmed to exist right now.
+install_options() {
+    local t=$1 p id
+    detect_os; p=$(pkg_name "$t")
+    case $OS_FAMILY in
+        fedora) [ -n "$(timeout 40 dnf -q repoquery --available "$p" 2>/dev/null)" ] && printf 'Fedora package\tsudo dnf install %s\n' "$p" ;;
+        debian) [ -n "$(apt-cache show "$p" 2>/dev/null)" ] && printf 'Distribution package\tsudo apt-get install %s\n' "$p" ;;
+        arch) pacman -Si "$p" >/dev/null 2>&1 && printf 'Arch package\tsudo pacman -S --needed %s\n' "$p" ;;
+        suse) zypper -q -n info "$p" 2>/dev/null | grep -q '^Name' && printf 'openSUSE package\tsudo zypper install %s\n' "$p" ;;
+        alpine) [ -n "$(apk search -e "$p" 2>/dev/null)" ] && printf 'Alpine package\tsudo apk add %s\n' "$p" ;;
+        void) xbps-query -R "$p" >/dev/null 2>&1 && printf 'Void package\tsudo xbps-install -S %s\n' "$p" ;;
+        ostree) printf 'Layered package (needs a reboot)\trpm-ostree install %s\n' "$p" ;;
+    esac
+    case $OS_FAMILY:$t in
+        fedora:ghostty) printf 'Community COPR (scottames/ghostty)\tsudo dnf copr enable scottames/ghostty && sudo dnf install ghostty\n' ;;
+        fedora:wezterm) printf "Author's COPR, nightly builds\tsudo dnf copr enable wezfurlong/wezterm-nightly && sudo dnf install wezterm\n" ;;
+    esac
+    id=${T_FLATPAK[$t]:-}
+    if [ -n "$id" ] && have flatpak && have curl && curl -fsS -m 10 -o /dev/null "https://flathub.org/api/v2/appstream/$id" 2>/dev/null; then
+        printf 'Flatpak from Flathub\tflatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user flathub %s\n' "$id"
+    fi
+    if have snap; then
+        case $t in ghostty|alacritty) timeout 15 snap info "$t" >/dev/null 2>&1 && printf 'Snap package\tsudo snap install %s --classic\n' "$t" ;; esac
+    fi
+    [ "$t" = kitty ] && have curl &&
+        printf 'Official kitty installer, into ~/.local/kitty.app\tcurl -L https://sw.kovidgoyal.net/kitty/installer.sh | sh /dev/stdin launch=n\n'
+    [ "$t" = alacritty ] && have cargo && printf 'Build with cargo (slow)\tcargo install alacritty\n'
+    return 0
+}
+# Prints "LABEL<TAB>COMMAND" for settings tools that come with a terminal.
+config_tools() {
+    case $1 in
+        kitty) printf 'Theme browser\tkitten themes\nFont chooser\tkitten choose-fonts\n' ;;
+        ghostty) printf 'Theme browser\tghostty +list-themes\nFonts Ghostty can see\tghostty +list-fonts | less\nCheck the config file\tghostty +validate-config && echo "The config file is valid."\nAll settings explained\tghostty +show-config --default --docs | less\n' ;;
+        wezterm) printf 'Fonts WezTerm can see\twezterm ls-fonts --list-system | less\nKey bindings\twezterm show-keys | less\n' ;;
+        xfce4-terminal) printf 'Preferences window\txfce4-terminal --preferences\n' ;;
+        gnome-terminal) printf 'Preferences window\tgnome-terminal --preferences\n' ;;
+        ptyxis) printf 'Preferences window\tptyxis --preferences\n' ;;
+        mate-terminal) printf 'Edit profile\tmate-terminal --preferences\n' ;;
+    esac
+}
+
+# ------------------------------------------------------------------------- TUI
+# Plain ANSI and the 16 basic colours only, so it looks the same in tmux, over
+# ssh and on the Linux console. No ncurses, dialog or whiptail needed.
+
+TUI=0
+tui_on() { TUI=1; stty -echo 2>/dev/null; printf '\033[?1049h\033[?25l'; }
+tui_off() { [ $TUI = 1 ] || return 0; TUI=0; stty echo 2>/dev/null; printf '\033[0m\033[?25h\033[?1049l'; }
+
+read_key() { # REPLY = up down pgup pgdn home end enter back resize or a character
+    local k rest
+    IFS= read -rsn1 -t 1 k || { [ $? -gt 128 ] && REPLY=tick || REPLY=back; return; }
+    case $k in
+        $'\e')
+            IFS= read -rsn1 -t 0.05 rest || { REPLY=back; return; }
+            if [ "$rest" = '[' ] || [ "$rest" = O ]; then
+                k=
+                while IFS= read -rsn1 -t 0.05 rest; do k+=$rest; [[ $rest =~ [A-Za-z~] ]] && break; done
+            fi
+            case $k in A) REPLY=up ;; B) REPLY=down ;; D) REPLY=back ;; C) REPLY=enter ;;
+                5~) REPLY=pgup ;; 6~) REPLY=pgdn ;; H|1~) REPLY=home ;; F|4~) REPLY=end ;; *) REPLY=none ;; esac ;;
+        '') REPLY=enter ;;
+        $'\177'|$'\b') REPLY=back ;;
+        *) REPLY=$k ;;
+    esac
+}
+
+# menu TITLE SUBTITLE START ITEM... ; REPLY = index, status 1 = went back.
+# Items starting with "-" are headings and can not be selected.
+menu() {
+    local title=$1 sub=$2 cur=$3; shift 3
+    local -a it=("$@"); local n=$# i top=0 rows cols vis size='' new line
+    [ "$n" -gt 0 ] || return 1
+    [ "$cur" -lt "$n" ] || cur=0
+    while [[ ${it[cur]} == -* ]]; do cur=$(((cur + 1) % n)); done
+    while :; do
+        new=$(stty size 2>/dev/null) || new='24 80'
+        if [ "$new" != "$size" ]; then
+            size=$new; rows=${size% *}; cols=${size#* }
+            [ "$rows" -ge 5 ] || rows=24; [ "$cols" -ge 10 ] || cols=80
+            printf '\033[2J'
+        fi
+        vis=$((rows - 5)); [ $vis -ge 1 ] || vis=1
+        [ "$cur" -lt "$top" ] && top=$cur
+        [ "$cur" -ge $((top + vis)) ] && top=$((cur - vis + 1))
+        [ "$cur" = 1 ] && [[ ${it[0]} == -* ]] && [ $vis -gt 1 ] && top=0
+        printf '\033[H\033[1;36m %s\033[0m\033[K\n\033[2m %s\033[0m\033[K\n\033[K\n' "${title:0:cols-2}" "${sub:0:cols-2}"
+        for ((i = top; i < top + vis; i++)); do
+            if [ $i -ge "$n" ]; then printf '\033[K\n'; continue; fi
+            line=${it[i]}
+            if [[ $line == -* ]]; then line=${line#-}; printf '\033[1m %s\033[0m\033[K\n' "${line:0:cols-2}"
+            elif [ $i = "$cur" ]; then printf '\033[7m > %s \033[0m\033[K\n' "${line:0:cols-5}"
+            else printf '   %s\033[K\n' "${line:0:cols-4}"; fi
+        done
+        line='Up/Down move   Enter select   q or Esc back'
+        [ "$n" -gt "$vis" ] && line="$((cur + 1))/$n   $line"
+        printf '\033[2m %s\033[0m\033[K' "${line:0:cols-2}"
+        read_key
+        case $REPLY in
+            up|k) while :; do cur=$(((cur - 1 + n) % n)); [[ ${it[cur]} == -* ]] || break; done ;;
+            down|j) while :; do cur=$(((cur + 1) % n)); [[ ${it[cur]} == -* ]] || break; done ;;
+            pgup) cur=$((cur > vis ? cur - vis : 0)) ;;
+            pgdn) cur=$((cur + vis < n ? cur + vis : n - 1)) ;;
+            home|g) cur=0 ;;
+            end|G) cur=$((n - 1)) ;;
+            enter) REPLY=$cur; return 0 ;;
+            back|q|h) return 1 ;;
+        esac
+        while [[ ${it[cur]} == -* ]]; do cur=$(((cur + 1) % n)); done
+    done
+}
+ask() { # ask PROMPT DEFAULT ; REPLY = answer, may be empty
+    local a
+    printf '\033[2J\033[H\033[?25h'; stty echo
+    IFS= read -rep " $1 " -i "$2" a; stty -echo; printf '\033[?25l'
+    REPLY=$a
+}
+confirm() { menu "$1" "${2:-}" 0 "No, go back" "Yes, do it" && [ "$REPLY" = 1 ]; }
+message() { menu "$1" "${2:-}" 0 "OK"; return 0; }
+# Leave the TUI, run something visible, come back.
+outside() {
+    tui_off
+    "$@"; local rc=$?
+    printf '\n\033[2m[ status %s - press Enter to return ]\033[0m' $rc; read -r
+    tui_on; return $rc
+}
+
+pick_from_options() { # TITLE SUB, "LABEL<TAB>COMMAND" lines in $3
+    local -a labels=() cmds=(); local l c
+    while IFS=$'\t' read -r l c; do [ -n "$l" ] && { labels+=("$l:  $c"); cmds+=("$c"); }; done <<<"$3"
+    [ ${#cmds[@]} -gt 0 ] || return 1
+    menu "$1" "$2" 0 "${labels[@]}" || return 1
+    REPLY=${cmds[REPLY]}
+}
+
+ui_install() {
+    local t=$1 opts
+    printf '\033[2J\033[H\n Looking for ways to install %s ...' "$t"
+    opts=$(install_options "$t")
+    if [ -z "$opts" ]; then message "$t is not available from any source checked here" "Checked the distribution, Flathub and known repositories"; return 1; fi
+    pick_from_options "Install $t" "Only sources found just now are listed. The command is shown before it runs." "$opts" || return 1
+    outside "$BASH" -c "printf '%s\n\n' \"\$1\"; eval \"\$1\"" _ "$REPLY"
+    hash -r
+    find_term "$t" || { message "$t is still not installed" "The installation did not finish"; return 1; }
+}
+
+ui_test() {
+    local t=$1 rc
+    printf '\033[2J\033[H\n Opening a test window in %s ...\n' "$t"
+    "$BASH" "$SELF" --terminal "$t" --only --title "myterm test: $t" -c \
+        'printf "\n  %s works.  \033[31mred \033[32mgreen \033[34mblue \033[38;2;255;128;0mtrue colour\033[0m  box: ┌─┐ │ └─┘\n\n  This window closes in 5 seconds.\n" "'"$t"'"; sleep 5' 2>"$STATE_DIR/test.log"
+    rc=$?
+    if [ $rc = 0 ]; then message "$t works" "The test command ran inside its window"
+    else message "$t did not work" "$(tail -n1 "$STATE_DIR/test.log")"; fi
+}
+
+ui_terminal() {
+    local t=$1 cur=0 r f d cfgfile
+    while :; do
+        if ! find_term "$t"; then
+            menu "$t" "${T_NOTE[$t]} - not installed" 0 "Install ..." || return
+            ui_install "$t" || return
+            continue
+        fi
+        pick_renderer "$t"; r=$(uses_gpu "$t" && echo "${CFG[$t.renderer]:-auto} (now: $RENDER)" || echo "always CPU")
+        cfgfile=; while IFS= read -r f; do [ -n "$f" ] && [ -z "$cfgfile" ] && [ -e "$HOME/$f" ] && cfgfile=$HOME/$f; done < <(term_files "$t")
+        d=$(main_conf "$t" "$HOME") && cfgfile=$HOME/$d
+        menu "$t" "${T_NOTE[$t]}" $cur \
+            "Use as the default on this machine$([ "${CFG[terminal]}" = "$t" ] && echo '   [current]')" \
+            "Open a test window" \
+            "Drawing: $r" \
+            "Font size: ${CFG[$t.font_size]:-its own setting}" \
+            "Settings tools ..." \
+            "Edit its settings file${cfgfile:+   ${cfgfile/#$HOME/\~}}" \
+            "Back up its settings" \
+            "Forget recorded crashes and failures" || return
+        cur=$REPLY
+        case $cur in
+            0) cfg_set terminal "$t" ;;
+            1) ui_test "$t" ;;
+            2) if uses_gpu "$t"; then
+                   menu "How should $t draw?" "Applies to new windows opened by myterm" 0 \
+                       "auto      GPU, but switch to software after a crash" \
+                       "gpu       always the GPU" \
+                       "software  never the GPU: avoids driver bugs, uses more CPU" &&
+                       case $REPLY in 0) cfg_set "$t.renderer" "" ;; 1) cfg_set "$t.renderer" gpu ;; 2) cfg_set "$t.renderer" software ;; esac
+               else message "$t always draws with the CPU" "There is nothing to switch"; fi ;;
+            3) ask "Font size for $t (empty: use its own setting):" "${CFG[$t.font_size]:-}"
+               if [[ $REPLY =~ ^([0-9]+(\.[0-9]+)?)?$ ]]; then cfg_set "$t.font_size" "$REPLY"; else message "Not a number: $REPLY"; fi ;;
+            4) d=$(config_tools "$t")
+               if [ -n "$d" ]; then pick_from_options "Settings tools for $t" "" "$d" && outside "$BASH" -c "$REPLY"
+               else message "$t has no settings tool of its own" "Use \"Edit its settings file\" instead"; fi ;;
+            5) if [ -n "$cfgfile" ]; then outside ${VISUAL:-${EDITOR:-$(type -P nano || type -P vim || echo vi)}} "$cfgfile"
+               else message "$t has no settings file yet" "Its defaults are in use, or it keeps settings elsewhere"; fi ;;
+            6) if do_backup "" "$t"; then message "Saved" "$REPLY"; else message "The backup failed"; fi ;;
+            7) [ -f "$HEALTH" ] && { grep -v "^[0-9]* $t " "$HEALTH" >"$HEALTH.tmp"; mv -f "$HEALTH.tmp" "$HEALTH"; }
+               message "Cleared" "$t gets a fresh start" ;;
+        esac
+    done
+}
+
+ui_import() {
+    local file dir t groups terms='' line; local -a files=() names=() labels=()
+    for file in "$BACKUP_DIR"/*.tar.gz; do [ -e "$file" ] && files=("$file" "${files[@]}"); done
+    for file in "${files[@]}"; do labels+=("${file##*/}"); done
+    menu "Import settings" "Current settings are backed up first" 0 "Type a file name ..." "${labels[@]}" || return
+    if [ "$REPLY" = 0 ]; then ask "Backup file:" "$HOME/"; file=${REPLY/#\~/$HOME}; [ -n "$file" ] || return
+    else file=${files[REPLY - 1]}; fi
+    QUIET=0; open_backup "$file" 2>"$STATE_DIR/test.log" || { message "Cannot import this file" "$(tail -n1 "$STATE_DIR/test.log")"; return; }
+    dir=$REPLY; labels=(); names=()
+    [ -f "$dir/myterm.conf" ] && { names+=(myterm); labels+=("myterm's own settings"); }
+    for t in "${ALL_TERMS[@]}"; do [ -d "$dir/files/$t" ] || [ -s "$dir/dconf/$t.ini" ] && { names+=("$t"); labels+=("$t"); }; done
+    line=$(sed -n 's/^host=//p' "$dir/manifest" | tr -cd 'A-Za-z0-9_-')
+    if menu "Import what?" "From $line" 0 "Everything" "${labels[@]}"; then
+        if [ "$REPLY" = 0 ]; then terms=${names[*]}; groups=all
+        else
+            terms=${names[REPLY - 1]}; groups=all
+            if main_conf "$terms" "$dir" >/dev/null; then
+                # shellcheck disable=SC2086
+                if menu "Which $terms settings?" "Other settings stay as they are" 0 "All of them" $GROUPS_ALL; then
+                    # shellcheck disable=SC2086
+                    [ "$REPLY" = 0 ] || { set -- $GROUPS_ALL; shift $((REPLY - 1)); groups=$1; }
+                else terms=; fi
+            fi
+        fi
+        [ -n "$terms" ] && confirm "Import $terms ($groups)?" "The current settings are saved first" &&
+            if do_import "$dir" "$terms" "$groups"; then message "Imported" "Previous settings: $REPLY"; else message "The import failed" "Nothing else was changed"; fi
+    fi
+    rm -rf -- "$dir"
+}
+
+ui_behaviour() {
+    local cur=0
+    while :; do
+        menu "Behaviour" "Settings for $HOST" $cur \
+            "Fallback order: ${CFG[fallbacks]}" \
+            "Keep the window open after a command: ${CFG[hold]}" \
+            "Seconds to show warnings in the window: ${CFG[warn_seconds]}" \
+            "Seconds to wait for a terminal before trying the next: ${CFG[timeout]}" \
+            "Shell for windows without a command: ${CFG[shell]}" \
+            "Custom terminal command: ${CFG[custom_cmd]:-none}" || return
+        cur=$REPLY
+        case $cur in
+            0) ask "Fallback terminals, in order, or auto:" "${CFG[fallbacks]}"; cfg_set fallbacks "${REPLY:-auto}" ;;
+            1) menu "Keep the window open?" "" 0 "error   when the command fails" "never" "always" &&
+                   { set -- error never always; shift "$REPLY"; cfg_set hold "$1"; } ;;
+            2) ask "Seconds (0: do not pause):" "${CFG[warn_seconds]}"; cfg_set warn_seconds "$REPLY"; cfg_load ;;
+            3) ask "Seconds:" "${CFG[timeout]}"; cfg_set timeout "$REPLY"; cfg_load ;;
+            4) ask "Shell path or auto:" "${CFG[shell]}"
+               if [ "${REPLY:-auto}" = auto ] || have "$REPLY"; then cfg_set shell "${REPLY:-auto}"; else message "Not found: $REPLY"; fi ;;
+            5) ask "Command that runs the program given after it (example: myterminal -e):" "${CFG[custom_cmd]}"; cfg_set custom_cmd "$REPLY" ;;
+        esac
+    done
+}
+
+configure() {
+    local cur=1 t s; local -a ready avail other names labels
+    if ! [ -t 0 ] || ! [ -t 1 ]; then
+        # Started from a menu or key binding: open our own window.
+        OPT_TITLE="myterm settings" CMD=("$SELF" --configure) MODE=argv
+        launch; return
+    fi
+    mkdir -p "$STATE_DIR"
+    trap tui_off EXIT; trap 'exit 130' INT TERM HUP
+    tui_on
+    while :; do
+        cfg_load; find_display
+        ready=() avail=() other=() names=() labels=()
+        for t in "${ALL_TERMS[@]}" custom; do
+            if ! find_term "$t"; then other+=("$t")
+            elif usable_here "$t"; then ready+=("$t")
+            else avail+=("$t"); fi
+        done
+        labels+=("-Installed"); names+=("")
+        for t in "${ready[@]}" "${avail[@]}"; do
+            s=' '; [ "$t" = "${CFG[terminal]}" ] && s='*'
+            printf -v s '%s %-16s %s' "$s" "$t" "${T_NOTE[$t]}"
+            usable_here "$t" || s+="  [not for this session]"
+            unhealthy "$t" && s+="  [failing]"
+            labels+=("$s"); names+=("$t")
+        done
+        labels+=("-More"); names+=("")
+        labels+=("  Install another terminal ..." "  Choose automatically$([ "${CFG[terminal]}" = auto ] && echo '   [current]')" \
+            "  Behaviour ..." "  Check for problems (doctor)" "  Back up all terminal settings" "  Import settings ..." "  Reset myterm")
+        names+=(@install @auto @behaviour @doctor @backup @import @reset)
+        menu "myterm $MYTERM_VERSION" "Default on $HOST: ${CFG[terminal]}" "$cur" "${labels[@]}" || break
+        cur=$REPLY
+        case ${names[cur]} in
+            @install)
+                labels=(); for t in "${other[@]}"; do [ "$t" = custom ] && continue; printf -v s '%-16s %s' "$t" "${T_NOTE[$t]}"; labels+=("$s"); done
+                menu "Install a terminal" "" 0 "${labels[@]}" && { t=${labels[REPLY]%% *}; ui_install "$t" && ui_terminal "$t"; } ;;
+            @auto) cfg_set terminal auto ;;
+            @behaviour) ui_behaviour ;;
+            @doctor) outside doctor ;;
+            @backup) if do_backup "" ""; then message "Saved" "$REPLY"; else message "The backup failed"; fi ;;
+            @import) ui_import ;;
+            @reset) confirm "Reset myterm on this machine?" "Terminals keep their own settings; the old file is kept" && { reset_all; message "Done"; } ;;
+            *) ui_terminal "${names[cur]}" ;;
+        esac
+    done
+    tui_off
+}
+
+reset_all() {
+    [ -f "$CONF" ] && mv -f -- "$CONF" "$CONF.old"
+    rm -f -- "$HEALTH"
+    cfg_defaults
+}
+
+# ---------------------------------------------------------------- command line
+
+usage() {
+    cat <<'HELP'
+myterm - open any command in whichever terminal emulator actually works
+
+  myterm                            open a shell
+  myterm 'make && ./run'            one argument: a shell command line
+  myterm htop -d 10                 several arguments: run exactly as given
+  myterm -t "Build" -- make -j8     with a window title
+
+Window
+  -t, --title TEXT      window title
+  -d, --dir DIR         working directory
+  -c, --command STR     shell command line (same as a single argument)
+      --class NAME      X11 instance/class for window manager rules, where supported
+      --font-size N     font size for this window
+      --hold[=WHEN]     keep the window open after the command: never|error|always
+      --wait            wait for the command and return its exit status
+      --attach [NAME]   open or create a tmux session (default: main)
+      --tmux            new tmux window instead of a terminal window
+      --here            run in the current terminal (also: Linux console, ssh)
+
+Terminal
+  -T, --terminal NAME   use this terminal; any name also works as an option:
+                        --kitty --ghostty --wezterm --xfce --xterm --foot ...
+      --only            do not fall back to another terminal
+      --gpu, --software how GPU terminals should draw
+      --safe            simplest terminal, no shell startup files, no GPU
+      --timeout N       seconds to wait for a terminal before trying the next
+      --term-arg ARG    pass ARG to the terminal itself (repeatable)
+
+Maintenance
+      --configure       settings TUI (also: myterm_configure, myterm_config)
+      --list            known terminals and their state
+      --doctor          look for problems, including slow or broken ~/.bashrc
+      --backup [FILE]   save the settings of all terminals
+      --import FILE     restore them; limit with --only-terminals "a b"
+                        and --groups "fonts colors keys window behavior"
+      --reset           forget myterm's settings and failure history
+      --reset-health    forget only the failure history
+      --dry-run         print what would run
+      --log             show recent events
+  -q, --quiet   -v, --verbose   -V, --version   -h, --help
+HELP
+}
+
+OPT_TITLE='' OPT_CLASS='' OPT_FONT='' OPT_TERM='' OPT_RENDER='' OPT_HOLD='' OPT_SAFE=0
+OPT_WAIT=0 OPT_TMUX=0 OPT_HERE=0 OPT_DRY=0 OPT_ONLY=0
+declare -a OPT_TERM_ARGS=() CMD=()
+MODE=argv
+
+need() { [ $# -ge 2 ] || die "$1 needs a value" 2; }
+
+main() {
+    local action=launch arg='' imp_terms='' imp_groups=all n dir
+    case ${0##*/} in myterm_config|myterm_configure|myterm-config|myterm-configure) action=configure ;; esac
+    cfg_load
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --title=*|--dir=*|--command=*|--class=*|--font-size=*|--terminal=*|--timeout=*|--term-arg=*|--import=*|--only-terminals=*|--groups=*)
+                n=$1; shift; set -- "${n%%=*}" "${n#*=}" "$@"; continue ;;
+            -t|--title) need "$@"; clean "$2"; OPT_TITLE=$REPLY; shift ;;
+            -d|--dir) need "$@"; cd -- "$2" 2>/dev/null || die "cannot enter $2"; shift ;;
+            -c|--command) need "$@"; CMD=("$2"); MODE=string; shift ;;
+            --class) need "$@"; OPT_CLASS=$2; shift ;;
+            --font-size) need "$@"; OPT_FONT=$2; shift ;;
+            -T|--terminal) need "$@"; canon "$2" || die "unknown terminal: $2 (see myterm --list)" 2; OPT_TERM=$REPLY; shift ;;
+            --timeout) need "$@"; [[ $2 =~ ^[1-9][0-9]{0,2}$ ]] || die "--timeout needs a number of seconds" 2; CFG[timeout]=$2; shift ;;
+            --term-arg) need "$@"; OPT_TERM_ARGS+=("$2"); shift ;;
+            --hold) OPT_HOLD=always ;;
+            --hold=never|--hold=error|--hold=always) OPT_HOLD=${1#*=} ;;
+            --wait) OPT_WAIT=1 ;;
+            --only) OPT_ONLY=1 ;;
+            --gpu) OPT_RENDER=gpu ;;
+            --software) OPT_RENDER=software ;;
+            --safe) OPT_SAFE=1; OPT_RENDER=software ;;
+            --tmux) OPT_TMUX=1 ;;
+            --here|--tty) OPT_HERE=1 ;;
+            --attach)
+                have tmux || die "tmux is not installed"
+                n=main; if [ $# -ge 2 ] && [[ $2 != -* ]]; then n=$2; shift; fi
+                CMD=(tmux new-session -A -s "$n"); MODE=argv; [ -n "$OPT_TITLE" ] || OPT_TITLE=$n ;;
+            --configure|--config) action=configure ;;
+            --list) action=list ;;
+            --doctor) action=doctor ;;
+            --log) action=log ;;
+            --backup) action=backup; if [ $# -ge 2 ] && [[ $2 != -* ]]; then arg=$2; shift; fi ;;
+            --backup=*) action=backup; arg=${1#*=} ;;
+            --import) need "$@"; action=import; arg=$2; shift ;;
+            --only-terminals) need "$@"; imp_terms=$2; shift ;;
+            --groups) need "$@"; imp_groups=${2//,/ }; shift ;;
+            --reset) action=reset ;;
+            --reset-health) action=reset-health ;;
+            --dry-run) OPT_DRY=1 ;;
+            -q|--quiet) QUIET=1 ;;
+            -v|--verbose) VERBOSE=1 ;;
+            -V|--version) echo "myterm $MYTERM_VERSION"; return ;;
+            -h|--help) usage; return ;;
+            --) shift; break ;;
+            --*) canon "${1#--}" || die "unknown option: $1 (see myterm --help)" 2; OPT_TERM=$REPLY ;;
+            -?*) die "unknown option: $1 (see myterm --help)" 2 ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if [ $# -gt 0 ]; then
+        [ ${#CMD[@]} -eq 0 ] || die "give either --command/--attach or a command, not both" 2
+        CMD=("$@"); [ $# -eq 1 ] && MODE=string
+        [ -n "$*" ] || CMD=()
+    fi
+    case $action in
+        launch)
+            launch ;;
+        configure) configure ;;
+        list) list_terms ;;
+        doctor) doctor ;;
+        log) if [ -f "$LOG" ]; then tail -n 40 "$LOG"; else echo "no events yet"; fi ;;
+        backup) do_backup "$arg" "$imp_terms" || die "the backup failed"; echo "saved $REPLY" ;;
+        import)
+            open_backup "$arg" || exit 1; dir=$REPLY
+            [ -n "$imp_terms" ] || imp_terms="$([ "$imp_groups" = all ] && echo myterm) $(sed -n 's/^terminals=//p' "$dir/manifest")"
+            do_import "$dir" "${imp_terms//,/ }" "$imp_groups"; n=$?
+            rm -rf -- "$dir"; [ $n = 0 ] || exit 1
+            echo "imported; previous settings are in $REPLY" ;;
+        reset) reset_all; echo "myterm is back to its defaults on $HOST" ;;
+        reset-health) rm -f -- "$HEALTH"; echo "failure history cleared" ;;
+    esac
+}
+case ${1:-} in
+    --__run) run_job "$2" ;;
+    --__supervise) supervise "$2" ;;
+    *) main "$@" ;;
+esac

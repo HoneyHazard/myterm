@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""pty LOGFILE COMMAND... - run COMMAND on a 30x90 pseudo terminal, log its output.
+Input comes from stdin. Exits when COMMAND does."""
+import fcntl, os, pty, select, struct, sys, termios
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 90, 0, 0))
+watch = [fd, 0]
+with open(sys.argv[1], "ab", 0) as log:
+    while True:
+        ready, _, _ = select.select(watch, [], [])
+        if fd in ready:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            log.write(data)
+        if 0 in ready:
+            data = os.read(0, 1024)
+            if data:
+                os.write(fd, data)
+            else:
+                watch.remove(0)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status) & 0xFF)
