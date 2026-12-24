@@ -5,7 +5,7 @@
 # One self-contained file: launcher, in-window runner, crash supervisor,
 # doctor, backup/import and the configuration TUI. See docs/ARCHITECTURE.md.
 
-MYTERM_VERSION=0.1.1
+MYTERM_VERSION=0.2.0
 
 if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 44 ]; then
     echo "myterm: needs bash 4.4 or newer" >&2; exit 1
@@ -1025,17 +1025,179 @@ install_options() {
     [ "$t" = alacritty ] && have cargo && printf 'Build with cargo (slow)\tcargo install alacritty\n'
     return 0
 }
-# Prints "LABEL<TAB>COMMAND" for settings tools that come with a terminal.
+# ------------------------------------------------------------- settings tools
+# What exists, what was tried and what was left out: docs/TOOLS.md
+
+GOGH='bash -c "$(curl -fsSL https://gogh.website/gogh)"'
+# Lines "LABEL<TAB>WHERE<TAB>NEEDS<TAB>COMMAND" for terminal $1.
+# WHERE: here = this terminal, win = a window of terminal $1 (the tool draws or
+#        detects it), web = open a page, note = only show the text.
+# NEEDS: empty when it comes with the terminal, else a name for tool_info.
 config_tools() {
-    case $1 in
-        kitty) printf 'Theme browser\tkitten themes\nFont chooser\tkitten choose-fonts\n' ;;
-        ghostty) printf 'Theme browser\tghostty +list-themes\nFonts Ghostty can see\tghostty +list-fonts | less\nCheck the config file\tghostty +validate-config && echo "The config file is valid."\nAll settings explained\tghostty +show-config --default --docs | less\n' ;;
-        wezterm) printf 'Fonts WezTerm can see\twezterm ls-fonts --list-system | less\nKey bindings\twezterm show-keys | less\n' ;;
-        xfce4-terminal) printf 'Preferences window\txfce4-terminal --preferences\n' ;;
-        gnome-terminal) printf 'Preferences window\tgnome-terminal --preferences\n' ;;
-        ptyxis) printf 'Preferences window\tptyxis --preferences\n' ;;
-        mate-terminal) printf 'Edit profile\tmate-terminal --preferences\n' ;;
+    local t=$1
+    row() { printf '%s\t%s\t%s\t%s\n' "$@"; }
+    case $t in
+        ghostty)
+            row 'All settings, themes, fonts: ghostty-config' here ghostty-config ghostty-config
+            row 'All settings, applied live: SpookiUI' win spookiui spookiui
+            row 'All settings in tabs: ghostcfg' here ghostcfg ghostcfg
+            row 'Web editor: ghostty.zerebos.com' web '' https://ghostty.zerebos.com
+            row 'Theme browser' win '' 'ghostty +list-themes'
+            row 'Fonts Ghostty can see' here '' 'ghostty +list-fonts | less'
+            row 'Check the settings file' here '' 'ghostty +validate-config && echo "The settings file is valid."'
+            row 'All settings explained' here '' 'ghostty +show-config --default --docs | less' ;;
+        kitty)
+            row 'Theme browser' win '' 'kitten themes'
+            row 'Font chooser' win '' 'kitten choose-fonts'
+            row 'Colours, font, size, opacity: ztc' here ztc 'TERM_CONFIG_TUI_BACKEND=kitty ztc'
+            row 'All settings, graphical: PBKittyConfigStudio' here pbkittyconfigstudio pbkittyconfigstudio
+            row 'Web editor: confitty.app' web '' https://confitty.app ;;
+        wezterm)
+            row 'Settings, colours, keys: wezterm-tui' here wezterm-tui wezterm-tui
+            row 'Search key bindings: wez-kv' here wkv wkv
+            row 'Fonts WezTerm can see' here '' 'wezterm ls-fonts --list-system | less'
+            row 'Key bindings' here '' 'wezterm show-keys | less' ;;
+        alacritty)
+            row 'Colours, font, size, opacity: ztc' here ztc 'TERM_CONFIG_TUI_BACKEND=alacritty ztc'
+            row 'Theme picker: alacritty-theme-switch' here ats 'ls ~/.config/alacritty/themes/*.toml >/dev/null 2>&1 || ats download-themes; ats'
+            row 'Update an old settings file' here '' 'alacritty migrate' ;;
+        foot)
+            row 'Check the settings file' here '' 'foot --check-config && echo "The settings file is valid."'
+            row 'Themes that come with foot' here '' 'ls /usr/share/foot/themes | less' ;;
+        rio)
+            row 'Web editor: terminal-settings' web '' 'https://niklasfp.github.io/terminal-settings/?app=rio'
+            row 'Write a settings file with the defaults' here '' '[ -e ~/.config/rio/config.toml ] && echo "There already is one." || rio --write-config' ;;
+        contour) row 'Settings window' note '' 'In a Contour window, press Ctrl+Shift+comma' ;;
+        cosmic-term) row 'Settings' note '' 'In a COSMIC Terminal window: menu View, Settings' ;;
+        gnome-terminal|ptyxis|xfce4-terminal|tilix) row 'Preferences window' here '' "$t --preferences" ;;
+        konsole) row 'Settings and profiles' note '' 'In a Konsole window: menu Settings, Configure Konsole' ;;
+        kgx) row 'Preferences' note '' 'In a Console window: main menu, Preferences' ;;
+        mate-terminal) row 'Profile preferences' note '' 'In a MATE Terminal window: menu Edit, Profile Preferences' ;;
+        terminator)
+            row 'Preferences' note '' 'Right-click in a Terminator window, then Preferences'
+            row 'Theme browser: terminator-themes plugin' note terminator-themes 'Switch it on in Preferences, Plugins. Then right-click, Themes' ;;
+        lxterminal) row 'Preferences' note '' 'In an LXTerminal window: menu Edit, Preferences' ;;
+        qterminal) row 'Preferences' note '' 'In a QTerminal window: menu File, Preferences' ;;
+        xterm) row 'Font size and options' note '' 'Hold Ctrl and press a mouse button in an xterm window; each button has its own menu' ;;
+        st) row 'Settings' note '' 'st is configured in config.h and compiled again' ;;
     esac
+    case $t in ghostty|kitty|wezterm|alacritty)
+        row '888 themes with preview: recol' win recol "recol -i --target $t" ;; esac
+    # Not for WezTerm: there Gogh only recolours the open window.
+    case $t in
+        xfce4-terminal) row 'Add one of 360 themes: Gogh (then Preferences, Colors, Presets)' win curl "TERMINAL=$t $GOGH" ;;
+        alacritty|foot|gnome-terminal|konsole|mate-terminal|tilix|terminator)
+            row '360 themes: Gogh' win curl "TERMINAL=$t $GOGH" ;;
+    esac
+    case $t in xterm|urxvt|st|foot|contour)
+        row 'Try 400 themes in one window: theme.sh' win theme.sh 'theme.sh -i; exec bash -i' ;; esac
+    case $t in xterm|urxvt)
+        row 'Apply ~/.Xresources to new windows' here xrdb 'xrdb -merge ~/.Xresources && echo Done.' ;; esac
+    case $t in gnome-terminal|ptyxis|kgx|mate-terminal|tilix)
+        row 'Every stored setting: dconf-editor' here dconf-editor "dconf-editor $(term_dconf "$t")" ;; esac
+}
+# REPLY = where a tool comes from, plus anything to know before using it.
+tool_info() {
+    case $1 in
+        ghostty-config) REPLY='github.com/Vitruves/ghostty-config' ;;
+        spookiui) REPLY='github.com/mattj85/SpookiUI' ;;
+        ghostcfg) REPLY='github.com/samkleespies/ghostcfg' ;;
+        ztc) REPLY='github.com/wadevelopers/ztc' ;;
+        pbkittyconfigstudio) REPLY='github.com/ppoilbarbe/PBKittyConfigStudio (85 MB)' ;;
+        wezterm-tui) REPLY='github.com/DarkoKuzmanovic/wezterm-tui - no longer developed' ;;
+        wkv) REPLY='github.com/sorafujitani/wez-kv' ;;
+        ats) REPLY='github.com/tichopad/alacritty-theme-switch' ;;
+        recol) REPLY='github.com/nlkli/recol' ;;
+        theme.sh) REPLY='github.com/lemnos/theme.sh - needs fzf' ;;
+        terminator-themes) REPLY='github.com/EliverLara/terminator-themes' ;;
+        *) REPLY='from your distribution' ;;
+    esac
+}
+# Tools land in these directories, which a window manager's PATH often lacks.
+tool_path() { REPLY=$PATH:$HOME/.local/bin:$HOME/.cargo/bin; }
+have_tool() {
+    case $1 in
+        '') return 0 ;;
+        terminator-themes) [ -e "$HOME/.config/terminator/plugins/terminator-themes.py" ] ;;
+        theme.sh) have_tool fzf && { tool_path; PATH=$REPLY type -P theme.sh >/dev/null; } ;;
+        *) tool_path; PATH=$REPLY type -P -- "$1" >/dev/null ;;
+    esac
+}
+distro_install() { # print the command that installs package $1
+    [ -n "$OS_FAMILY" ] || detect_os
+    case $OS_FAMILY in
+        fedora) echo "sudo dnf install $1" ;;
+        debian) echo "sudo apt-get install $1" ;;
+        arch) echo "sudo pacman -S --needed $1" ;;
+        suse) echo "sudo zypper install $1" ;;
+        alpine) echo "sudo apk add $1" ;;
+        void) echo "sudo xbps-install -S $1" ;;
+        ostree) echo "rpm-ostree install $1" ;;
+        *) return 1 ;;
+    esac
+}
+# Prints "LABEL<TAB>COMMAND" for every way to install tool $1 that can work here.
+# Nothing but distribution packages needs root.
+tool_install_options() {
+    local c x86='' n=$1
+    [ "$(uname -m)" = x86_64 ] && x86=1
+    opt() { printf '%s\t%s\n' "$1" "$2"; }
+    python_app() { # package or git+URL
+        have uv && opt 'With uv' "uv tool install $1"
+        if have pipx; then opt 'With pipx' "pipx install $1"
+        elif ! have uv; then
+            c=pipx; [ "$OS_FAMILY" = arch ] && c=python-pipx
+            c=$(distro_install $c) && opt 'With pipx, installed first' "$c && pipx install $1"
+        fi
+    }
+    # The newest release file of repository $1 whose URL matches $2.
+    release_url() { printf '"$(curl -fsSL https://api.github.com/repos/%s/releases/latest | grep -o "https://[^\\"]*%s" | head -n1)"' "$1" "$2"; }
+    detect_os
+    case $n in
+        ghostty-config|ghostcfg) python_app "$n" ;;
+        ztc) python_app git+https://github.com/wadevelopers/ztc ;;
+        wezterm-tui) python_app git+https://github.com/DarkoKuzmanovic/wezterm-tui ;;
+        spookiui) have git && have python3 && opt 'Into ~/.local' 'git clone --depth 1 https://github.com/mattj85/SpookiUI ~/.local/share/SpookiUI && cd ~/.local/share/SpookiUI && ./install.sh' ;;
+        pbkittyconfigstudio) [ -n "$x86" ] && have curl && opt 'Program file into ~/.local/bin' \
+            "mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/$n $(release_url ppoilbarbe/PBKittyConfigStudio linux-x86_64) && chmod +x ~/.local/bin/$n" ;;
+        wkv)
+            c=; case $(uname -m) in x86_64) c=amd64 ;; aarch64) c=arm64 ;; esac
+            [ -n "$c" ] && have curl && opt 'Program file into ~/.local/bin' \
+                "mkdir -p ~/.local/bin && curl -fL $(release_url sorafujitani/wez-kv "linux_$c.tar.gz") | tar -xzf - -C ~/.local/bin wkv" ;;
+        recol)
+            [ -n "$x86" ] && have curl && have python3 && opt 'Program file into ~/.local/bin' \
+                "mkdir -p ~/.local/bin && f=\$(mktemp) && curl -fL -o \$f $(release_url nlkli/recol linux-amd64.zip) && python3 -m zipfile -e \$f ~/.local/bin && chmod +x ~/.local/bin/recol; rm -f \$f"
+            have cargo && opt 'Build with cargo' 'cargo install --git https://github.com/nlkli/recol' ;;
+        ats) have npm && opt 'With npm, into ~/.local' 'npm install -g --prefix ~/.local alacritty-theme-switch' ;;
+        theme.sh)
+            c='mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/theme.sh https://raw.githubusercontent.com/lemnos/theme.sh/master/bin/theme.sh && chmod +x ~/.local/bin/theme.sh'
+            have fzf || c="$(distro_install fzf) && $c"
+            have curl && opt 'Script into ~/.local/bin' "$c" ;;
+        terminator-themes) have curl && opt 'Plugin into ~/.config/terminator' \
+            "mkdir -p ~/.config/terminator/plugins && curl -fL -o ~/.config/terminator/plugins/$n.py https://raw.githubusercontent.com/EliverLara/terminator-themes/master/plugin/$n.py" ;;
+        xrdb)
+            case $OS_FAMILY in debian) c=x11-xserver-utils ;; arch) c=xorg-xrdb ;; *) c=xrdb ;; esac
+            c=$(distro_install $c) && opt 'Distribution package' "$c" ;;
+        *) c=$(distro_install "$n") && opt 'Distribution package' "$c" ;;
+    esac
+    return 0
+}
+run_tool() { # TERMINAL WHERE COMMAND ; called outside the TUI
+    tool_path; local path=$REPLY
+    if [ "$2" = win ] && find_display && usable_here "$1"; then
+        PATH=$path "$BASH" "$SELF" --terminal "$1" --only --hold=error --wait -c "PATH=$(printf %q "$path"); $3"
+    else PATH=$path "$BASH" -c "$3"; fi
+}
+list_tools() { # [TERMINAL]
+    local t label where need cmd s
+    for t in ${1:-"${ALL_TERMS[@]}"}; do
+        printf '%s\n' "$t"
+        while IFS=$'\x1f' read -r label where need cmd; do
+            s=; have_tool "$need" || { tool_info "$need"; s="  [not installed: $REPLY]"; }
+            printf '  %s%s\n' "$label" "$s"
+            case $where in web|note) printf '      %s\n' "$cmd" ;; esac
+        done < <(config_tools "$t" | tr '\t' '\037')
+    done
 }
 
 # ------------------------------------------------------------------------- TUI
@@ -1153,6 +1315,41 @@ ui_test() {
     else message "$t did not work" "$(tail -n1 "$STATE_DIR/test.log")"; fi
 }
 
+ui_tools() {
+    local t=$1 cur=0 i l w n c s opts; local -a labels where needs cmds
+    while :; do
+        labels=() where=() needs=() cmds=()
+        # A tab would merge empty fields when read splits on it.
+        while IFS=$'\x1f' read -r l w n c; do
+            s=; have_tool "$n" || s='   [install]'
+            labels+=("$l$s"); where+=("$w"); needs+=("$n"); cmds+=("$c")
+        done < <(config_tools "$t" | tr '\t' '\037')
+        if [ ${#labels[@]} = 0 ]; then message "No settings tool is known for $t" "Use \"Edit its settings file\" instead"; return; fi
+        menu "Settings tools for $t" "[install] marks independent projects, not checked by myterm" "$cur" "${labels[@]}" || return
+        cur=$REPLY i=$REPLY n=${needs[i]}
+        if ! have_tool "$n"; then
+            opts=$(tool_install_options "$n"); tool_info "$n"
+            if [ -z "$opts" ]; then message "No way to install $n was found here" "$REPLY"; continue; fi
+            pick_from_options "Install $n?" "$REPLY" "$opts" || continue
+            outside "$BASH" -c "printf '%s\n\n' \"\$1\"; eval \"\$1\"" _ "$REPLY"
+            hash -r
+            have_tool "$n" || message "$n is still not installed" "The installation did not finish"
+            continue
+        fi
+        case ${where[i]} in
+            note) message "${cmds[i]}" ;;
+            web) if have xdg-open && find_display; then xdg-open "${cmds[i]}" >/dev/null 2>&1 </dev/null & fi
+                 message "${cmds[i]}" "Opening in your browser. Save the result as the settings file of $t" ;;
+            *)
+                if [ "$n" = wezterm-tui ] && ! grep -qsE 'require[ (]*["'"'"']settings["'"'"']' ~/.config/wezterm/wezterm.lua ~/.wezterm.lua; then
+                    menu "WezTerm will not use what wezterm-tui saves yet" "Add this line to ~/.config/wezterm/wezterm.lua, above \"return config\":" 0 \
+                        "OK, start wezterm-tui" "-" "-for k, v in pairs(require('settings')) do config[k] = v end" || continue
+                fi
+                outside run_tool "$t" "${where[i]}" "${cmds[i]}" ;;
+        esac
+    done
+}
+
 ui_terminal() {
     local t=$1 cur=0 r f d cfgfile
     while :; do
@@ -1186,9 +1383,7 @@ ui_terminal() {
                else message "$t always draws with the CPU" "There is nothing to switch"; fi ;;
             3) ask "Font size for $t (empty: use its own setting):" "${CFG[$t.font_size]:-}"
                if [[ $REPLY =~ ^([0-9]+(\.[0-9]+)?)?$ ]]; then cfg_set "$t.font_size" "$REPLY"; else message "Not a number: $REPLY"; fi ;;
-            4) d=$(config_tools "$t")
-               if [ -n "$d" ]; then pick_from_options "Settings tools for $t" "" "$d" && outside "$BASH" -c "$REPLY"
-               else message "$t has no settings tool of its own" "Use \"Edit its settings file\" instead"; fi ;;
+            4) ui_tools "$t" ;;
             5) if [ -n "$cfgfile" ]; then outside ${VISUAL:-${EDITOR:-$(type -P nano || type -P vim || echo vi)}} "$cfgfile"
                else message "$t has no settings file yet" "Its defaults are in use, or it keeps settings elsewhere"; fi ;;
             6) if do_backup "" "$t"; then message "Saved" "$REPLY"; else message "The backup failed"; fi ;;
@@ -1341,6 +1536,7 @@ Terminal
 Maintenance
       --configure       settings TUI (also: myterm_configure, myterm_config)
       --list            known terminals and their state
+      --tools [NAME]    settings tools for each terminal
       --doctor          look for problems, including slow or broken ~/.bashrc
       --backup [FILE]   save the settings of all terminals
       --import FILE     restore them; limit with --only-terminals "a b"
@@ -1391,6 +1587,7 @@ main() {
                 CMD=(tmux new-session -A -s "$n"); MODE=argv; [ -n "$OPT_TITLE" ] || OPT_TITLE=$n ;;
             --configure|--config) action=configure ;;
             --list) action=list ;;
+            --tools) action=tools; if [ $# -ge 2 ] && [[ $2 != -* ]]; then canon "$2" || die "unknown terminal: $2 (see myterm --list)" 2; arg=$REPLY; shift; fi ;;
             --doctor) action=doctor ;;
             --log) action=log ;;
             --backup) action=backup; if [ $# -ge 2 ] && [[ $2 != -* ]]; then arg=$2; shift; fi ;;
@@ -1422,6 +1619,7 @@ main() {
             launch ;;
         configure) configure ;;
         list) list_terms ;;
+        tools) list_tools "$arg" ;;
         doctor) doctor ;;
         log) if [ -f "$LOG" ]; then tail -n 40 "$LOG"; else echo "no events yet"; fi ;;
         backup) do_backup "$arg" "$imp_terms" || die "the backup failed"; echo "saved $REPLY" ;;

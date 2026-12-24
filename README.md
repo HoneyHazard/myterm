@@ -49,6 +49,11 @@ choose the default terminal, switch GPU or software drawing, set the font size,
 open a test window, install other terminals and start the settings tools they
 come with. Settings are kept per host, so a synced home directory is fine.
 
+**Settings tools** lists what can configure each terminal: its own tools, web
+editors, and independent projects such as ghostty-config, wezterm-tui, ztc and
+recol, which it offers to install. `myterm --tools` prints the list;
+[docs/TOOLS.md](docs/TOOLS.md) says what was tested and what was left out.
+
 `myterm --doctor` looks for common problems, including slow or broken shell
 startup files, and names the slowest lines.
 

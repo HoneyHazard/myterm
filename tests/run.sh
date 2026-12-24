@@ -78,6 +78,18 @@ t_tui_renderer() { tui '\r' j j '\r' '\e[B' j '\r' q q; has "$CONF" "ghostty.ren
 t_tui_import() { mkdir -p .config/kitty; echo 'font_size 9' >.config/kitty/kitty.conf; "$MT" --backup >/dev/null; echo 'font_size 20' >.config/kitty/kitty.conf
     printf 'warn_seconds=0\n' >"$CONF"; tui G k '\r' j '\r' '\r' j '\r' '\r' q; eq "$(cat .config/kitty/kitty.conf)" "font_size 9" imported; }
 t_tui_reset() { tui G '\r' j '\r' '\r' q; [ -e "$CONF" ] && eq exists gone settings; [ -e "$CONF.old" ] || eq missing kept "old settings"; }
+t_tools_list() { "$MT" --tools >out; for w in $("$MT" --list | awk '{print $1}'); do grep -A1 "^$w\$" out | grep -q '^  ' || eq none some "tools for $w"; done
+    has out "wezterm-tui  [not installed: github.com/DarkoKuzmanovic/wezterm-tui" missing; hasnt out "mate-terminal --preferences" "option that does not exist"; "$MT" --tools nonsense 2>/dev/null; eq $? 2 unknown; }
+t_tui_tool_runs() { # found in ~/.local/bin although PATH lacks it
+    mkdir -p .local/bin; printf '#!/bin/sh\ntouch ~/ran\n' >.local/bin/ghostty-config; chmod +x .local/bin/ghostty-config
+    tui '\r' j j j j '\r' '\r' '\r' q q q; [ -e ran ] || eq no yes "tool ran"; }
+t_tui_tool_window() { # a tool that belongs in the terminal's own window
+    printf '#!/bin/sh\necho "$*" >~/ran\n' >"$T/bin/kitten"; chmod +x "$T/bin/kitten"
+    tui j '\r' j j j j '\r' '\r' '\r' q q q; eq "$(cat ran)" themes command; has "$FAKE_LOG" "kitty ok" window; }
+t_tui_tool_install() { # the command is shown and nothing happens without a choice
+    printf '#!/bin/sh\necho "$*" >~/pipx-args\n' >"$T/bin/pipx"; chmod +x "$T/bin/pipx"; rm -f "$T/tools/uv"
+    tui '\r' j j j j '\r' '\r' q q q q; [ -e pipx-args ] && eq ran no "without asking"; has "$T/tui" "pipx install ghostty-config" shown
+    tui '\r' j j j j '\r' '\r' '\r' '\r' '\r' q q q; eq "$(cat pipx-args)" "install ghostty-config" command; }
 t_here() { eq "$("$MT" --here 'echo "a  b"')" "a  b" string; eq "$("$MT" --here -- printf '%s|' 'a b' c)" "a b|c|" argv; "$MT" --here 'exit 4'; eq $? 4 status; }
 t_no_display() { unset DISPLAY; "$MT" true </dev/null 2>err; eq $? 1 status; has err "no graphical display" message; TERM=xterm "$PTY" log.here "$MT" 'echo here-$((40+2))' </dev/null >/dev/null; has log.here here-42 "runs in place"; }
 t_tmux() {

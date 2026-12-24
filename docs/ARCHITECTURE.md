@@ -83,6 +83,9 @@ A terminal's settings can still name programs to run. Import only files you trus
 Add it to `ALL_TERMS`, `T_NOTE` and `build_argv`. If it draws with the GPU, add it
 to `uses_gpu`; if not, consider `SAFE_TERMS`. Add its settings to `term_files`.
 
+Settings tools are rows in `config_tools`. A tool that has to be installed also
+needs an entry in `tool_info` and `tool_install_options`. Run it before adding it.
+
 ## Tests
 
 `tests/run.sh` uses fake terminals that fail, hang, wake up late or crash. It opens
