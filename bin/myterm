@@ -5,7 +5,7 @@
 # One self-contained file: launcher, in-window runner, crash supervisor,
 # doctor, backup/import and the configuration TUI. See docs/ARCHITECTURE.md.
 
-MYTERM_VERSION=0.1.0
+MYTERM_VERSION=0.1.1
 
 if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -lt 44 ]; then
     echo "myterm: needs bash 4.4 or newer" >&2; exit 1
@@ -671,6 +671,15 @@ run_normal() {
                 : >"$job/rc_expected"
                 cat >"$job/bashrc" <<'RC'
 [ -f ~/.bashrc ] && . ~/.bashrc
+# Terminals normally inject this themselves, but only into shells they start.
+if [ -n "${GHOSTTY_RESOURCES_DIR:-}" ]; then
+    [ -r "$GHOSTTY_RESOURCES_DIR/shell-integration/bash/ghostty.bash" ] &&
+        . "$GHOSTTY_RESOURCES_DIR/shell-integration/bash/ghostty.bash"
+elif [ -n "${KITTY_INSTALLATION_DIR:-}" ]; then
+    export KITTY_SHELL_INTEGRATION=enabled
+    [ -r "$KITTY_INSTALLATION_DIR/shell-integration/bash/kitty.bash" ] &&
+        . "$KITTY_INSTALLATION_DIR/shell-integration/bash/kitty.bash"
+fi
 : >"$MYTERM_JOB/rc_ok"; unset MYTERM_JOB
 RC
                 rc_watchdog; dog=$!

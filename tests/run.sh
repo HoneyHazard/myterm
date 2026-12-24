@@ -36,7 +36,7 @@ t_late_never_runs_twice() { FAKE_ghostty=late "$MT" --timeout 2 --wait 'echo hi 
 t_daemon_client() { FAKE_ghostty=daemon "$MT" --wait 'echo hi >out'; eq "$(cat out)" hi output; eq "$(used)" "ghostty " "no fallback"; }
 t_all_fail() { FAKE_ghostty=fail FAKE_kitty=fail FAKE_xfce4_terminal=fail FAKE_xterm=fail "$MT" true </dev/null 2>err; eq $? 1 status; has err "no terminal could be opened" message; }
 t_crash_switches_to_software() {
-    FAKE_ghostty=segv_later "$MT" --wait true; sleep 1
+    FAKE_ghostty=segv_later "$MT" --wait true; for _ in {1..50}; do [ -s "$STATE/health" ] && break; sleep 0.1; done
     has "$STATE/health" "ghostty gpu crash" recorded; : >"$FAKE_LOG"
     "$MT" --wait 'echo "[$LIBGL_ALWAYS_SOFTWARE]" >out'; has "$FAKE_LOG" "ghostty ok LIBGL=1" software; eq "$(cat out)" "[]" "not inherited by programs"; }
 t_demoted_after_two_failures() {
