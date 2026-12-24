@@ -75,6 +75,21 @@ tui() { # keys... ; run the settings TUI on a pseudo terminal
 t_tui_select() { printf 'warn_seconds=0\n' >"$CONF"; tui j '\r' '\r' q q; has "$CONF" "terminal=kitty" saved; has "$T/tui" "[current]" shown; has "$T/tui" $'\e[?1049l' "screen restored"; }
 t_tui_renderer() { tui '\r' j j '\r' '\e[B' j '\r' q q; has "$CONF" "ghostty.renderer=software" saved; }
 
+t_tui_import() { mkdir -p .config/kitty; echo 'font_size 9' >.config/kitty/kitty.conf; "$MT" --backup >/dev/null; echo 'font_size 20' >.config/kitty/kitty.conf
+    printf 'warn_seconds=0\n' >"$CONF"; tui G k '\r' j '\r' '\r' j '\r' '\r' q; eq "$(cat .config/kitty/kitty.conf)" "font_size 9" imported; }
+t_tui_reset() { tui G '\r' j '\r' '\r' q; [ -e "$CONF" ] && eq exists gone settings; [ -e "$CONF.old" ] || eq missing kept "old settings"; }
+t_here() { eq "$("$MT" --here 'echo "a  b"')" "a  b" string; eq "$("$MT" --here -- printf '%s|' 'a b' c)" "a b|c|" argv; "$MT" --here 'exit 4'; eq $? 4 status; }
+t_no_display() { unset DISPLAY; "$MT" true </dev/null 2>err; eq $? 1 status; has err "no graphical display" message; TERM=xterm "$PTY" log.here "$MT" 'echo here-$((40+2))' </dev/null >/dev/null; has log.here here-42 "runs in place"; }
+t_tmux() {
+    have_tmux || return; tmux() { command tmux -L "mt$$" -f /dev/null "$@"; }
+    tmux new-session -d -s t -x 80 -y 24; tmux send-keys -t t "'$MT' --tmux -t 'my win' 'echo hi >$HOME/out; sleep 5'" Enter; sleep 2.5
+    eq "$(cat out)" hi output; eq "$(tmux list-windows -t t -F '#W' | tail -n1)" "my win" name; tmux kill-server; }
+t_attach() { "$MT" --dry-run --attach work >/dev/null; eq $? 0 status; printf '#!/bin/sh\necho "$@" >"$HOME/out"\n' >"$T/bin/tmux"; chmod +x "$T/bin/tmux"; "$MT" --wait --attach work; eq "$(cat out)" "new-session -A -s work" command; }
+t_other_shell() { # a login shell that is not bash is started as it is
+    printf '#!/bin/sh\necho "zsh $*" >"$HOME/out"\n' >"$T/bin/zsh"; chmod +x "$T/bin/zsh"; SHELL=$T/bin/zsh "$MT" --wait; eq "$(cat out)" "zsh -i" "interactive shell"
+    SHELL=/sbin/nologin "$MT" --wait 'echo ok >out'; eq "$(cat out)" ok "commands still use bash"; }
+have_tmux() { type -P tmux >/dev/null; }
+
 run_one() { BAD=0; setup "$1"; "$1"; [ $BAD = 0 ]; }
 if [ $# -gt 0 ]; then TESTS=("${@/#/t_}"); else mapfile -t TESTS < <(compgen -A function t_ | sort); fi
 running=0
